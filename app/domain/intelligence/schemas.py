@@ -284,11 +284,30 @@ class LyricsSyncRequest(BaseModel):
     plain_text: str = ""
     duration_seconds: int = Field(default=0, ge=0, le=3600)
     language: str = "fa"
+    audio_url: str = ""
 
 
 class LyricsSyncResponse(BaseModel):
     content: str
-    source: Literal["lrclib", "estimated_sync", "none"]
+    source: Literal[
+        "lrclib",
+        "asr_forced_align",
+        "audio_envelope_sync",
+        "estimated_sync",
+        "none",
+    ]
     language: str = "fa"
     line_count: int = 0
     message: str = ""
+    confidence: float = 0.0
+    anchored_ratio: float = 0.0
+    audio_analyzed: bool = False
+    asr_provider: str = ""
+    alignment_quality: Literal[
+        "exact_lrclib",
+        "audio_word_aligned",
+        "audio_envelope_estimated",
+        "text_estimated",
+        "none",
+    ] = "none"
+    asr_configured: bool = False

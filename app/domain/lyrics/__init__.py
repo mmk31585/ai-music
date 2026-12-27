@@ -1,9 +1,16 @@
 """Lyrics domain — transcription, forced alignment, normalisation, LRC formatting, scoring."""
 
+from app.domain.lyrics.audio_envelope import (
+    AudioEnvelope,
+    analyze_audio_envelope,
+    compute_active_regions,
+)
 from app.domain.lyrics.forced_aligner import (
     AlignedLine,
     TimedWord,
     align_lyrics_to_words,
+    alignment_stats,
+    expand_segments_to_words,
     format_lrc_timestamp,
     normalize_for_align,
     render_aligned_lrc,
@@ -11,12 +18,24 @@ from app.domain.lyrics.forced_aligner import (
 
 __all__ = [
     "AlignedLine",
+    "AudioEnvelope",
     "TimedWord",
     "align_lyrics_to_words",
+    "alignment_stats",
+    "analyze_audio_envelope",
+    "compute_active_regions",
+    "expand_segments_to_words",
     "format_lrc_timestamp",
     "normalize_for_align",
     "render_aligned_lrc",
 ]
+
+try:
+    from app.domain.lyrics.sync_engine import sync_lyrics
+
+    __all__.append("sync_lyrics")
+except ImportError:
+    pass
 
 try:
     from app.domain.lyrics.confidence import compute_overall_confidence

@@ -1,3 +1,4 @@
+import importlib.util
 from typing import Literal
 
 from pydantic import model_validator
@@ -45,7 +46,17 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.2
     openrouter_api_key: str = ""
     openai_api_key: str = ""
+    groq_api_key: str = ""
+    deepgram_api_key: str = ""
     ollama_base_url: str = ""
+
+    # ── Cloud / Local ASR (for real audio-to-lyrics forced alignment) ────
+    asr_provider: Literal["auto", "groq", "openai", "deepgram", "local", "none"] = "auto"
+    asr_model: str = ""
+    asr_timeout_seconds: float = 20.0
+    audio_download_timeout_seconds: float = 10.0
+    audio_max_bytes: int = 24 * 1024 * 1024  # 24 MB guard (under Groq/OpenAI 25 MB limit)
+    lyrics_lead_in_seconds: float = 0.15
 
     # ── Storage mode ─────────────────────────────────────────────────────
     storage_mode: Literal["shared_volume", "presigned_url"] = "shared_volume"
@@ -104,6 +115,31 @@ class Settings(BaseSettings):
 
     def parsed_fallback_models(self) -> list[str]:
         return [m.strip() for m in self.llm_fallback_models.split(",") if m.strip()]
+
+    def resolved_asr_provider(self) -> str:
+        """Return the active ASR provider name, or empty string if none is available."""
+        choice = (self.asr_provider or "auto").strip().lower()
+        if choice == "none":
+            return ""
+        if choice == "groq":
+            return "groq" if self.groq_api_key.strip() else ""
+        if choice == "openai":
+            return "openai" if self.openai_api_key.strip() else ""
+        if choice == "deepgram":
+            return "deepgram" if self.deepgram_api_key.strip() else ""
+        if choice == "local":
+            return "local" if importlib.util.find_spec("faster_whisper") is not None else ""
+
+        # auto: prefer fast free-tier cloud Whisper first, then OpenAI, Deepgram, local ML worker
+        if self.groq_api_key.strip():
+            return "groq"
+        if self.openai_api_key.strip():
+            return "openai"
+        if self.deepgram_api_key.strip():
+            return "deepgram"
+        if importlib.util.find_spec("faster_whisper") is not None:
+            return "local"
+        return ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

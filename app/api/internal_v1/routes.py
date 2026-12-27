@@ -5,7 +5,6 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.internal_v1.auth import require_internal_token
@@ -31,6 +30,7 @@ from app.domain.intelligence.schemas import (
     TasteProfile,
     TrackAnalyzeRequest,
 )
+from app.domain.lyrics.sync_engine import sync_lyrics
 from app.engines.recommendation.engine import RecommendationEngine
 from app.engines.taste.profiler import build_taste_profile
 from app.infrastructure.cache import cache
@@ -44,12 +44,15 @@ rec_engine = RecommendationEngine()
 
 @router.get("/health", tags=["internal-health"])
 async def internal_health() -> dict[str, object]:
+    asr_provider = settings.resolved_asr_provider()
     return {
         "status": "ok",
         "service": settings.app_name,
         "schema": settings.db_schema,
         "llm_configured": bool(settings.llm_enabled and settings.llm_model),
         "llm_model": settings.llm_model or "heuristic_fallback",
+        "asr_configured": bool(asr_provider),
+        "asr_provider": asr_provider or "none",
     }
 
 
@@ -449,179 +452,6 @@ async def suggest_gamification_missions(
     )
 
 
-import difflib
-import re
-
-
-def _format_lrc_time(seconds: float) -> str:
-    clamped = max(0.0, seconds)
-    mins = int(clamped // 60)
-    secs = clamped - mins * 60
-    return f"[{mins:02d}:{secs:05.2f}]"
-
-
-def _norm_text(s: str) -> str:
-    if not s:
-        return ""
-    s = s.lower().replace("\u200c", " ").replace("ي", "ی").replace("ك", "ک")
-    s = re.sub(r"[\u064b-\u065f\u0670]", "", s)  # strip Arabic diacritics
-    s = re.sub(r"[^\w\s\u0600-\u06ff]", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-
-def _text_sim(a: str, b: str) -> float:
-    na, nb = _norm_text(a), _norm_text(b)
-    if not na or not nb:
-        return 0.0
-    return difflib.SequenceMatcher(None, na, nb).ratio()
-
-
-def _lyrics_overlap(plain_a: str, plain_b: str) -> float:
-    if not plain_a or not plain_b:
-        return 0.0
-    tokens_a = {w for w in _norm_text(plain_a).split() if len(w) > 2}
-    tokens_b = {w for w in _norm_text(plain_b).split() if len(w) > 2}
-    if not tokens_a or not tokens_b:
-        return 0.0
-    return len(tokens_a & tokens_b) / float(max(1, min(len(tokens_a), len(tokens_b))))
-
-
-def _build_weighted_lrc(plain_text: str, duration_seconds: int) -> tuple[str, int]:
-    """Generate stanza-aware weighted LRC timestamps from plain lyrics."""
-    raw_lines = [ln.strip() for ln in plain_text.splitlines()]
-    entries: list[tuple[str, float]] = []
-    pending_break = False
-    for ln in raw_lines:
-        if not ln:
-            pending_break = bool(entries)
-            continue
-        # Weight by words + characters; short lines take less time than long lines
-        words = len(ln.split())
-        weight = max(4.0, len(ln) * 0.65 + words * 2.2)
-        if pending_break:
-            # Add extra pause gap before a new stanza/chorus
-            weight += 6.0
-            pending_break = False
-        entries.append((ln, weight))
-
-    if not entries:
-        return "", 0
-
-    total_dur = float(duration_seconds) if duration_seconds > 20 else float(len(entries) * 4 + 16)
-    intro = min(10.0, max(3.0, total_dur * 0.07))
-    outro = min(8.0, max(3.0, total_dur * 0.06))
-    usable = max(float(len(entries) * 1.8), total_dur - intro - outro)
-
-    weight_sum = sum(w for _, w in entries)
-    cursor = intro
-    out_lines: list[str] = []
-    for ln, w in entries:
-        out_lines.append(f"{_format_lrc_time(cursor)} {ln}")
-        cursor += usable * (w / weight_sum)
-    return "\n".join(out_lines), len(out_lines)
-
-
-def _score_lrclib_candidate(
-    item: dict[str, object],
-    title: str,
-    artist: str,
-    duration_seconds: int,
-    plain_text: str,
-) -> float:
-    cand_title = str(item.get("trackName") or "")
-    cand_artist = str(item.get("artistName") or "")
-    cand_dur = float(item.get("duration") or 0.0)
-    cand_plain = str(item.get("plainLyrics") or item.get("syncedLyrics") or "")
-
-    t_sim = _text_sim(title, cand_title)
-    score = t_sim * 45.0
-
-    if artist:
-        a_sim = _text_sim(artist, cand_artist)
-        if a_sim < 0.45:
-            score -= 30.0  # strongly reject wrong artist
-        else:
-            score += a_sim * 35.0
-    else:
-        score += 10.0
-
-    if duration_seconds > 0 and cand_dur > 0:
-        diff = abs(cand_dur - float(duration_seconds))
-        if diff <= 2.0:
-            score += 20.0
-        elif diff <= 5.0:
-            score += 12.0
-        elif diff <= 10.0:
-            score += 5.0
-        elif diff > 15.0:
-            score -= 25.0
-
-    if plain_text and cand_plain:
-        overlap = _lyrics_overlap(plain_text, cand_plain)
-        score += overlap * 25.0
-        if overlap < 0.2:
-            score -= 20.0
-
-    return score
-
-
-async def _fetch_lrclib(
-    title: str,
-    artist: str,
-    duration_seconds: int,
-    plain_text: str = "",
-) -> tuple[str, str]:
-    headers = {"User-Agent": "MUSE-AI-Service/1.0 (https://music-three-coral.vercel.app)"}
-    params: dict[str, str | int] = {"track_name": title}
-    if artist:
-        params["artist_name"] = artist
-    if duration_seconds > 0:
-        params["duration"] = duration_seconds
-
-    async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
-        # 1. Exact lookup (must still pass duration/artist sanity check)
-        try:
-            res = await client.get("https://lrclib.net/api/get", params=params)
-            if res.status_code == 200:
-                data = res.json()
-                if isinstance(data, dict):
-                    s = _score_lrclib_candidate(data, title, artist, duration_seconds, plain_text)
-                    synced = str(data.get("syncedLyrics") or "").strip()
-                    plain = str(data.get("plainLyrics") or "").strip()
-                    if s >= 55.0 and (synced or plain):
-                        return synced, plain
-        except Exception:
-            pass
-
-        # 2. Scored fuzzy search (never blindly pick the first item)
-        try:
-            query = f"{artist} {title}".strip() if artist else title
-            res = await client.get("https://lrclib.net/api/search", params={"q": query})
-            if res.status_code == 200:
-                items = res.json()
-                if isinstance(items, list):
-                    best_synced = ("", "", 0.0)
-                    best_plain = ("", 0.0)
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        sc = _score_lrclib_candidate(item, title, artist, duration_seconds, plain_text)
-                        synced = str(item.get("syncedLyrics") or "").strip()
-                        plain = str(item.get("plainLyrics") or "").strip()
-                        if synced and sc > best_synced[2]:
-                            best_synced = (synced, plain, sc)
-                        if plain and sc > best_plain[1]:
-                            best_plain = (plain, sc)
-                    if best_synced[0] and best_synced[2] >= 65.0:
-                        return best_synced[0], best_synced[1]
-                    if best_plain[0] and best_plain[1] >= 65.0:
-                        return "", best_plain[0]
-        except Exception:
-            pass
-
-    return "", ""
-
-
 @router.post(
     "/lyrics/sync",
     response_model=LyricsSyncResponse,
@@ -629,46 +459,4 @@ async def _fetch_lrclib(
     tags=["intelligence-lyrics"],
 )
 async def sync_lyrics_with_internet(req: LyricsSyncRequest) -> LyricsSyncResponse:
-    title = req.title.strip()
-    artist = req.artist.strip()
-    plain_text = req.plain_text.strip()
-
-    synced_from_web = ""
-    plain_from_web = ""
-    if title:
-        synced_from_web, plain_from_web = await _fetch_lrclib(
-            title,
-            artist,
-            req.duration_seconds,
-            plain_text,
-        )
-
-    if synced_from_web:
-        line_count = sum(1 for ln in synced_from_web.splitlines() if ln.strip())
-        return LyricsSyncResponse(
-            content=synced_from_web,
-            source="lrclib",
-            language=req.language or "fa",
-            line_count=line_count,
-            message="Verified synced LRC matched from LRCLIB",
-        )
-
-    source_text = plain_text or plain_from_web
-    if source_text:
-        lrc, count = _build_weighted_lrc(source_text, req.duration_seconds)
-        if lrc:
-            return LyricsSyncResponse(
-                content=lrc,
-                source="estimated_sync",
-                language=req.language or "fa",
-                line_count=count,
-                message="Stanza-aware weighted LRC generated (audio forced alignment requires worker)",
-            )
-
-    return LyricsSyncResponse(
-        content="",
-        source="none",
-        language=req.language or "fa",
-        line_count=0,
-        message="No verified synced lyrics found and no plain text provided",
-    )
+    return await sync_lyrics(req)
