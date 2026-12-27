@@ -1,5 +1,5 @@
 """
-SQLAlchemy ORM models for ml-service's OWN database.
+SQLAlchemy ORM models for ai-service's intelligence database schema.
 
 This database is separate from the Go backend's catalog database. It tracks
 job lifecycle for ML processing tasks.
