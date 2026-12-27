@@ -31,8 +31,8 @@ WORKDIR /app
 # Copy dependency manifests first for layer caching
 COPY pyproject.toml uv.lock ./
 
-# Install dependencies (no dev group in production)
-RUN uv sync --frozen --no-dev
+# Install dependencies including heavy audio/ML worker stack (no dev group in production)
+RUN uv sync --frozen --no-dev --extra ml
 
 # Copy the rest of the application
 COPY . .

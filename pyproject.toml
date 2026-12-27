@@ -3,35 +3,38 @@ name = "ai-service"
 version = "0.2.0"
 description = "MUSE Context-Aware Music Intelligence & Audio/ML service — intent parsing, taste profiling, recommendations, transcription"
 requires-python = ">=3.12"
+# Slim default dependencies so Vercel's `uv sync --no-dev --frozen` stays fast
+# and well under the 250 MB serverless bundle limit.
 dependencies = [
-    "alembic>=1.13",
-    "asyncpg>=0.29",
-    "celery[redis]>=5.3",
-    "fastapi>=0.110",
-    "faster-whisper>=1.0",
-    "ffmpeg-python>=0.2.0",
-    "hazm>=0.10.0",
-    "httpx>=0.27",
-    "librosa>=0.10",
-    "litellm>=1.55",
-    "numpy>=1.26",
-    "Pillow>=10.4",
-    "pgvector>=0.2.5",
-    "psycopg2-binary>=2.9.12",
-    "pydantic>=2.6",
-    "pydantic-settings>=2.2",
-    "python-multipart>=0.0.32",
-    "redis>=5.0",
-    "scikit-learn>=1.4",
-    "sqlalchemy[asyncio]>=2.0",
+    "fastapi>=0.110,<1.0",
+    "httpx>=0.27,<1.0",
+    "litellm>=1.55,<2.0",
+    "pydantic>=2.6,<3.0",
+    "pydantic-settings>=2.2,<3.0",
+    "redis>=5.0,<6.0",
     "uvicorn[standard]>=0.29",
 ]
 
 [project.optional-dependencies]
-audio = [
-    "openl3>=0.4.2",
-    "tensorflow-cpu>=2.15",
+# Heavy audio/ML worker dependencies (install with `uv sync --extra ml` in Docker/VPS)
+ml = [
+    "alembic>=1.13",
+    "asyncpg>=0.29",
+    "celery[redis]>=5.3",
+    "faster-whisper>=1.0",
+    "ffmpeg-python>=0.2.0",
+    "hazm>=0.10.0",
+    "librosa>=0.10",
+    "numpy>=1.26",
+    "Pillow>=10.4",
+    "pgvector>=0.2.5",
+    "psycopg2-binary>=2.9.12",
+    "python-multipart>=0.0.32",
+    "scikit-learn>=1.4",
+    "sqlalchemy[asyncio]>=2.0",
 ]
+# Note: openl3==0.4.2 uses removed stdlib `imp` and is incompatible with Python 3.12 lock resolution.
+# Install it separately on Python 3.11 if GPU/audio-embedding extraction is needed.
 
 [tool.ruff]
 line-length = 100
