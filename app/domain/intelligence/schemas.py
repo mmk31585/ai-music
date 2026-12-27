@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class EnergyRange(BaseModel):
+    min: float = Field(default=0.3, ge=0.0, le=1.0)
+    max: float = Field(default=0.7, ge=0.0, le=1.0)
+
+    @property
+    def midpoint(self) -> float:
+        return (self.min + self.max) / 2.0
+
+
+class ValenceRange(BaseModel):
+    min: float = Field(default=0.3, ge=0.0, le=1.0)
+    max: float = Field(default=0.75, ge=0.0, le=1.0)
+
+    @property
+    def midpoint(self) -> float:
+        return (self.min + self.max) / 2.0
+
+
+class MusicIntent(BaseModel):
+    """Structured representation of what the user needs RIGHT NOW."""
+
+    intent: str = "contextual_discovery"
+    activity: str | None = None
+    mood: list[str] = Field(default_factory=list)
+    target_energy: EnergyRange = Field(default_factory=EnergyRange)
+    target_valence: ValenceRange = Field(default_factory=ValenceRange)
+    discovery_level: float = Field(default=0.4, ge=0.0, le=1.0)
+    familiarity: float = Field(default=0.6, ge=0.0, le=1.0)
+    avoid: list[str] = Field(default_factory=list)
+    desired_genres: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    source: Literal["llm", "heuristic_fallback", "manual"] = "heuristic_fallback"
+    model_used: str = "heuristic-v1"
+    summary: str = ""
+
+
+class ContextParseRequest(BaseModel):
+    user_id: str
+    session_id: str = "default"
+    message: str = Field(..., min_length=1, max_length=1000)
+    language: str = "fa"
+
+
+class ContextSession(BaseModel):
+    """Ephemeral session context — NEVER overwrites long-term taste."""
+
+    context_id: str
+    user_id: str
+    session_id: str
+    message: str = ""
+    intent: str = "contextual_discovery"
+    activity: str | None = None
+    mood: list[str] = Field(default_factory=list)
+    target_energy: EnergyRange = Field(default_factory=EnergyRange)
+    target_valence: ValenceRange = Field(default_factory=ValenceRange)
+    discovery_level: float = Field(default=0.4, ge=0.0, le=1.0)
+    familiarity: float = Field(default=0.6, ge=0.0, le=1.0)
+    avoid: list[str] = Field(default_factory=list)
+    desired_genres: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    source: str = "heuristic_fallback"
+    model_used: str = "heuristic-v1"
+    summary: str = ""
+    expires_at: datetime
+
+
+class ContextPatchRequest(BaseModel):
+    activity: str | None = None
+    mood: list[str] | None = None
+    target_energy: EnergyRange | None = None
+    target_valence: ValenceRange | None = None
+    discovery_level: float | None = Field(default=None, ge=0.0, le=1.0)
+    familiarity: float | None = Field(default=None, ge=0.0, le=1.0)
+    add_avoid: list[str] = Field(default_factory=list)
+    remove_avoid: list[str] = Field(default_factory=list)
+    desired_genres: list[str] | None = None
+
+
+class ListeningEvent(BaseModel):
+    event_id: str
+    user_id: str
+    track_id: str
+    event_type: Literal[
+        "like",
+        "unlike",
+        "add_to_playlist",
+        "replay",
+        "completed",
+        "long_listening",
+        "early_skip",
+        "skip",
+        "dislike",
+        "started",
+    ]
+    artist_id: str | None = None
+    genres: list[str] = Field(default_factory=list)
+    moods: list[str] = Field(default_factory=list)
+    energy: float | None = None
+    valence: float | None = None
+    position_seconds: int | None = None
+    duration_seconds: int | None = None
+    source: str | None = None
+    occurred_at: datetime | None = None
+
+
+class TasteProfile(BaseModel):
+    """Long-term user preference profile with exponential time decay."""
+
+    user_id: str
+    profile_version: int = 1
+    preferred_genres: dict[str, float] = Field(default_factory=dict)
+    preferred_artists: dict[str, float] = Field(default_factory=dict)
+    preferred_moods: dict[str, float] = Field(default_factory=dict)
+    avg_energy: float = 0.55
+    avg_valence: float = 0.55
+    discovery_preference: float = 0.4
+    familiarity_preference: float = 0.6
+    confidence: float = 0.0
+    updated_at: datetime
+
+
+class TrackCandidate(BaseModel):
+    """Track metadata & optional acoustic features passed from Go backend or DB."""
+
+    track_id: str
+    title: str = ""
+    artist_id: str = ""
+    artist_name: str = ""
+    album_id: str = ""
+    genres: list[str] = Field(default_factory=list)
+    moods: list[str] = Field(default_factory=list)
+    energy: float | None = Field(default=None, ge=0.0, le=1.0)
+    valence: float | None = Field(default=None, ge=0.0, le=1.0)
+    danceability: float | None = Field(default=None, ge=0.0, le=1.0)
+    acousticness: float | None = Field(default=None, ge=0.0, le=1.0)
+    instrumentalness: float | None = Field(default=None, ge=0.0, le=1.0)
+    tempo: float | None = None
+    popularity: float = Field(default=0.5, ge=0.0, le=1.0)
+    is_previously_heard: bool = False
+    is_liked: bool = False
+    language: str | None = None
+    embedding: list[float] | None = None
+
+
+class RecommendationRequest(BaseModel):
+    user_id: str
+    session_id: str = "default"
+    context_id: str | None = None
+    context: MusicIntent | None = None
+    message: str | None = None
+    taste_profile: TasteProfile | None = None
+    candidates: list[TrackCandidate] = Field(default_factory=list)
+    exclude_track_ids: list[str] = Field(default_factory=list)
+    strategy: Literal[
+        "context_aware",
+        "comfort_listening",
+        "mood_discovery",
+        "new_music_exploration",
+        "focus_session",
+    ] = "context_aware"
+    limit: int = Field(default=20, ge=1, le=100)
+    max_per_artist: int = Field(default=2, ge=1, le=10)
+    max_per_album: int = Field(default=2, ge=1, le=10)
+    mmr_lambda: float = Field(default=0.72, ge=0.0, le=1.0)
+
+
+class RecommendationAdjustments(BaseModel):
+    novelty: float | None = Field(default=None, ge=0.0, le=1.0)
+    energy_direction: Literal["higher", "lower", "neutral"] = "neutral"
+    avoid_recently_recommended: bool = True
+    add_avoid: list[str] = Field(default_factory=list)
+
+
+class RecommendationRefreshRequest(BaseModel):
+    recommendation_id: str
+    user_id: str
+    context_id: str | None = None
+    adjustments: RecommendationAdjustments = Field(default_factory=RecommendationAdjustments)
+    candidates: list[TrackCandidate] = Field(default_factory=list)
+    exclude_track_ids: list[str] = Field(default_factory=list)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class RecommendationItem(BaseModel):
+    track_id: str
+    rank: int
+    score: float
+    relevance_score: float
+    taste_score: float
+    context_score: float
+    novelty_score: float
+    diversity_score: float
+    category: Literal["familiar", "discovery", "unexpected"]
+    reason_code: str
+    reason: str
+
+
+class RecommendationResponse(BaseModel):
+    recommendation_id: str
+    context_id: str | None = None
+    strategy: str
+    model_version: str = "ranker-v1"
+    context_summary: str = ""
+    tracks: list[RecommendationItem] = Field(default_factory=list)
+    cache_hit: bool = False
+
+
+class FeedbackRequest(BaseModel):
+    user_id: str
+    recommendation_id: str | None = None
+    track_id: str | None = None
+    context_id: str | None = None
+    feedback_type: Literal[
+        "liked",
+        "disliked",
+        "not_my_mood",
+        "too_repetitive",
+        "too_slow",
+        "too_fast",
+        "too_sad",
+        "too_aggressive",
+        "want_more_like_this",
+        "want_something_different",
+    ]
+    feedback_value: dict[str, Any] = Field(default_factory=dict)
+
+
+class FeedbackResponse(BaseModel):
+    accepted: bool = True
+    feedback_id: str
+    context_updated: bool = False
+    taste_updated: bool = False
+
+
+class TrackAnalyzeRequest(BaseModel):
+    audio_url: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = None
+
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    track_id: str
+    status: Literal["queued", "processing", "completed", "failed"]
+    result: dict[str, Any] | None = None
+    error: str | None = None

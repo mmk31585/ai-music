@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import math
+from datetime import UTC, datetime
+
+from app.domain.intelligence.schemas import ListeningEvent, TasteProfile
+
+EVENT_WEIGHTS: dict[str, float] = {
+    "like": 4.0,
+    "unlike": -2.0,
+    "add_to_playlist": 3.0,
+    "replay": 2.0,
+    "completed": 1.0,
+    "long_listening": 0.5,
+    "started": 0.1,
+    "skip": -0.3,
+    "early_skip": -1.0,
+    "dislike": -4.0,
+}
+
+# Half-life of ~45 days (lambda = ln(2)/45 ≈ 0.0154 per day)
+DEFAULT_DECAY_LAMBDA_PER_DAY = 0.0154
+
+
+def build_taste_profile(
+    user_id: str,
+    events: list[ListeningEvent],
+    existing: TasteProfile | None = None,
+    now: datetime | None = None,
+    decay_lambda: float = DEFAULT_DECAY_LAMBDA_PER_DAY,
+) -> TasteProfile:
+    """Compute a user's long-term taste profile using exponential time decay.
+
+    Preference(u, x) = sum(w_i * exp(-lambda * delta_days_i))
+    """
+    ref_time = now or datetime.now(UTC)
+    genre_scores: dict[str, float] = {}
+    artist_scores: dict[str, float] = {}
+    mood_scores: dict[str, float] = {}
+    energy_weighted = 0.0
+    energy_weight_sum = 0.0
+    valence_weighted = 0.0
+    valence_weight_sum = 0.0
+
+    for evt in events:
+        base_weight = EVENT_WEIGHTS.get(evt.event_type, 0.0)
+        if base_weight == 0.0:
+            continue
+        evt_time = evt.occurred_at or ref_time
+        if evt_time.tzinfo is None:
+            evt_time = evt_time.replace(tzinfo=UTC)
+        delta_days = max(0.0, (ref_time - evt_time).total_seconds() / 86400.0)
+        decayed = base_weight * math.exp(-decay_lambda * delta_days)
+
+        if evt.artist_id:
+            artist_scores[evt.artist_id] = artist_scores.get(evt.artist_id, 0.0) + decayed
+        for g in evt.genres:
+            key = g.strip().lower()
+            if key:
+                genre_scores[key] = genre_scores.get(key, 0.0) + decayed
+        for m in evt.moods:
+            key = m.strip().lower()
+            if key:
+                mood_scores[key] = mood_scores.get(key, 0.0) + decayed
+
+        if decayed > 0:
+            if evt.energy is not None:
+                energy_weighted += evt.energy * decayed
+                energy_weight_sum += decayed
+            if evt.valence is not None:
+                valence_weighted += evt.valence * decayed
+                valence_weight_sum += decayed
+
+    def _normalize_positive(scores: dict[str, float]) -> dict[str, float]:
+        pos = {k: v for k, v in scores.items() if v > 0}
+        if not pos:
+            return {}
+        peak = max(pos.values())
+        return {k: round(v / peak, 4) for k, v in sorted(pos.items(), key=lambda x: -x[1])[:40]}
+
+    avg_energy = (
+        round(energy_weighted / energy_weight_sum, 3)
+        if energy_weight_sum > 0
+        else (existing.avg_energy if existing else 0.55)
+    )
+    avg_valence = (
+        round(valence_weighted / valence_weight_sum, 3)
+        if valence_weight_sum > 0
+        else (existing.avg_valence if existing else 0.55)
+    )
+
+    confidence = round(min(1.0, len(events) / 30.0), 3)
+    discovery_pref = existing.discovery_preference if existing else 0.4
+    familiarity_pref = round(1.0 - discovery_pref, 3)
+
+    return TasteProfile(
+        user_id=user_id,
+        profile_version=(existing.profile_version + 1) if existing else 1,
+        preferred_genres=_normalize_positive(genre_scores),
+        preferred_artists=_normalize_positive(artist_scores),
+        preferred_moods=_normalize_positive(mood_scores),
+        avg_energy=avg_energy,
+        avg_valence=avg_valence,
+        discovery_preference=discovery_pref,
+        familiarity_preference=familiarity_pref,
+        confidence=confidence,
+        updated_at=ref_time,
+    )
