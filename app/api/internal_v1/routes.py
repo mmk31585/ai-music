@@ -5,6 +5,7 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.internal_v1.auth import require_internal_token
@@ -20,6 +21,8 @@ from app.domain.intelligence.schemas import (
     GamificationSuggestionRequest,
     GamificationSuggestionResponse,
     JobStatusResponse,
+    LyricsSyncRequest,
+    LyricsSyncResponse,
     ListeningEvent,
     MusicIntent,
     RecommendationRefreshRequest,
@@ -443,4 +446,123 @@ async def suggest_gamification_missions(
         tip=tip,
         source="heuristic_fallback",
         missions=missions,
+    )
+
+
+def _format_lrc_time(seconds: float) -> str:
+    clamped = max(0.0, seconds)
+    mins = int(clamped // 60)
+    secs = clamped - mins * 60
+    return f"[{mins:02d}:{secs:05.2f}]"
+
+
+def _build_weighted_lrc(plain_text: str, duration_seconds: int) -> tuple[str, int]:
+    lines = [ln.strip() for ln in plain_text.splitlines() if ln.strip()]
+    if not lines:
+        return "", 0
+    total_dur = float(duration_seconds) if duration_seconds > 20 else float(len(lines) * 4 + 14)
+    intro = min(8.0, total_dur * 0.08)
+    outro = min(6.0, total_dur * 0.06)
+    usable = max(float(len(lines) * 2), total_dur - intro - outro)
+
+    weights = [max(4, len(ln)) for ln in lines]
+    weight_sum = float(sum(weights))
+    cursor = intro
+    out_lines: list[str] = []
+    for ln, w in zip(lines, weights, strict=True):
+        out_lines.append(f"{_format_lrc_time(cursor)} {ln}")
+        cursor += usable * (float(w) / weight_sum)
+    return "\n".join(out_lines), len(out_lines)
+
+
+async def _fetch_lrclib(title: str, artist: str, duration_seconds: int) -> tuple[str, str]:
+    headers = {"User-Agent": "MUSE-AI-Service/1.0 (https://music-three-coral.vercel.app)"}
+    params: dict[str, str | int] = {"track_name": title}
+    if artist:
+        params["artist_name"] = artist
+    if duration_seconds > 0:
+        params["duration"] = duration_seconds
+
+    async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+        # 1. Exact lookup
+        try:
+            res = await client.get("https://lrclib.net/api/get", params=params)
+            if res.status_code == 200:
+                data = res.json()
+                synced = (data.get("syncedLyrics") or "").strip()
+                plain = (data.get("plainLyrics") or "").strip()
+                if synced or plain:
+                    return synced, plain
+        except Exception:
+            pass
+
+        # 2. Fuzzy search fallback
+        try:
+            query = f"{artist} {title}".strip() if artist else title
+            res = await client.get("https://lrclib.net/api/search", params={"q": query})
+            if res.status_code == 200:
+                items = res.json()
+                if isinstance(items, list):
+                    plain_fallback = ""
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        synced = (item.get("syncedLyrics") or "").strip()
+                        plain = (item.get("plainLyrics") or "").strip()
+                        if synced:
+                            return synced, plain
+                        if plain and not plain_fallback:
+                            plain_fallback = plain
+                    if plain_fallback:
+                        return "", plain_fallback
+        except Exception:
+            pass
+
+    return "", ""
+
+
+@router.post(
+    "/lyrics/sync",
+    response_model=LyricsSyncResponse,
+    dependencies=[Depends(require_internal_token)],
+    tags=["intelligence-lyrics"],
+)
+async def sync_lyrics_with_internet(req: LyricsSyncRequest) -> LyricsSyncResponse:
+    title = req.title.strip()
+    artist = req.artist.strip()
+    plain_text = req.plain_text.strip()
+
+    synced_from_web = ""
+    plain_from_web = ""
+    if title:
+        synced_from_web, plain_from_web = await _fetch_lrclib(title, artist, req.duration_seconds)
+
+    if synced_from_web:
+        line_count = sum(1 for ln in synced_from_web.splitlines() if ln.strip())
+        return LyricsSyncResponse(
+            content=synced_from_web,
+            source="lrclib",
+            language=req.language or "fa",
+            line_count=line_count,
+            message="Synced LRC fetched from LRCLIB",
+        )
+
+    source_text = plain_text or plain_from_web
+    if source_text:
+        lrc, count = _build_weighted_lrc(source_text, req.duration_seconds)
+        if lrc:
+            return LyricsSyncResponse(
+                content=lrc,
+                source="estimated_sync",
+                language=req.language or "fa",
+                line_count=count,
+                message="Weighted LRC timestamps generated",
+            )
+
+    return LyricsSyncResponse(
+        content="",
+        source="none",
+        language=req.language or "fa",
+        line_count=0,
+        message="No synced lyrics or plain text available",
     )

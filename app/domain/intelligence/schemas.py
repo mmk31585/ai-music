@@ -276,3 +276,19 @@ class GamificationSuggestionResponse(BaseModel):
     tip: str
     source: Literal["llm", "heuristic_fallback"] = "heuristic_fallback"
     missions: list[GamificationMissionSuggestion] = Field(default_factory=list)
+
+
+class LyricsSyncRequest(BaseModel):
+    title: str
+    artist: str = ""
+    plain_text: str = ""
+    duration_seconds: int = Field(default=0, ge=0, le=3600)
+    language: str = "fa"
+
+
+class LyricsSyncResponse(BaseModel):
+    content: str
+    source: Literal["lrclib", "estimated_sync", "none"]
+    language: str = "fa"
+    line_count: int = 0
+    message: str = ""
