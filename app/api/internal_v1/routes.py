@@ -16,6 +16,9 @@ from app.domain.intelligence.schemas import (
     EnergyRange,
     FeedbackRequest,
     FeedbackResponse,
+    GamificationMissionSuggestion,
+    GamificationSuggestionRequest,
+    GamificationSuggestionResponse,
     JobStatusResponse,
     ListeningEvent,
     MusicIntent,
@@ -375,3 +378,69 @@ async def get_job_status(job_id: str) -> JobStatusResponse:
             detail={"error": {"code": "JOB_NOT_FOUND", "message": "Analysis job not found"}},
         )
     return job
+
+
+@router.post(
+    "/gamification/missions",
+    response_model=GamificationSuggestionResponse,
+    dependencies=[Depends(require_internal_token)],
+    tags=["intelligence-gamification"],
+)
+async def suggest_gamification_missions(
+    req: GamificationSuggestionRequest,
+) -> GamificationSuggestionResponse:
+    genre_hint = req.favorite_genres[0] if req.favorite_genres else "جدید"
+    if req.streak_days == 0:
+        tip = "با ثبت حضور امروز اولین استمرار خودت را شروع کن و پاداش اضافه بگیر."
+    elif req.streak_days < 7:
+        remaining = 7 - req.streak_days
+        tip = f"فقط {remaining} روز تا نشان «استمرار ۷ روزه» فاصله داری — ادامه بده!"
+    else:
+        tip = f"عالیه! {req.streak_days} روز متوالی همراه MUSE هستی. امروز یک سبک تازه کشف کن."
+
+    missions = [
+        GamificationMissionSuggestion(
+            title="کشف سریع امروز",
+            description=f"۲ آهنگ از حال‌وهوای {genre_hint} گوش بده",
+            challenge_type="streams",
+            target_count=2,
+            xp_reward=30,
+            action_route="/explore",
+            reason="مناسب برای شروع سریع و حفظ استمرار",
+        ),
+        GamificationMissionSuggestion(
+            title="حمایت از موزیک محبوب",
+            description="۱ آهنگ که حالت را خوب می‌کند لایک کن",
+            challenge_type="likes",
+            target_count=1,
+            xp_reward=25,
+            action_route="/ai/mood-explorer",
+            reason="پیشنهاد هوشمند بر اساس سلیقه لحظه‌ای",
+        ),
+        GamificationMissionSuggestion(
+            title="معرفی به دوستان",
+            description="۱ آهنگ یا کارت لیرک را با دوستانت به اشتراک بگذار",
+            challenge_type="shares",
+            target_count=1,
+            xp_reward=35,
+            action_route="/library",
+            reason="امتیاز سریع بدون نیاز به پخش طولانی",
+        ),
+    ]
+
+    if req.level >= 5:
+        missions[0] = GamificationMissionSuggestion(
+            title="سفر خارج از سلیقه",
+            description="۳ آهنگ تازه از کشف تصادفی امروز پخش کن",
+            challenge_type="explore",
+            target_count=3,
+            xp_reward=55,
+            action_route="/ai/mood-explorer",
+            reason="برای کاربران سطح بالا جهت کشف صداهای جدید",
+        )
+
+    return GamificationSuggestionResponse(
+        tip=tip,
+        source="heuristic_fallback",
+        missions=missions,
+    )

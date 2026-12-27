@@ -252,3 +252,27 @@ class JobStatusResponse(BaseModel):
     status: Literal["queued", "processing", "completed", "failed"]
     result: dict[str, Any] | None = None
     error: str | None = None
+
+
+class GamificationMissionSuggestion(BaseModel):
+    title: str
+    description: str
+    challenge_type: Literal["streams", "likes", "shares", "login", "explore"]
+    target_count: int = Field(ge=1, le=50)
+    xp_reward: int = Field(ge=10, le=300)
+    action_route: str = "/explore"
+    reason: str = ""
+
+
+class GamificationSuggestionRequest(BaseModel):
+    user_id: str
+    level: int = Field(default=1, ge=1, le=20)
+    streak_days: int = Field(default=0, ge=0)
+    completed_today: int = Field(default=0, ge=0)
+    favorite_genres: list[str] = Field(default_factory=list)
+
+
+class GamificationSuggestionResponse(BaseModel):
+    tip: str
+    source: Literal["llm", "heuristic_fallback"] = "heuristic_fallback"
+    missions: list[GamificationMissionSuggestion] = Field(default_factory=list)
