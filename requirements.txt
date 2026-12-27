@@ -1,0 +1,9 @@
+# Slim dependencies for Vercel Python Serverless (stays well under the 250 MB limit).
+# Heavy audio/ML dependencies (faster-whisper, librosa, celery, torch) live in
+# pyproject.toml for Docker / self-hosted worker deployments.
+fastapi>=0.110,<1.0
+pydantic>=2.6,<3.0
+pydantic-settings>=2.2,<3.0
+httpx>=0.27,<1.0
+redis>=5.0,<6.0
+litellm>=1.55,<2.0
