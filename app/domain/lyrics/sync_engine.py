@@ -7,7 +7,7 @@ Waterfall:
      official ``plain_text`` lines onto LRCLIB's exact timestamps).
   2. **Cloud ASR / local faster-whisper + global DP forced alignment** when
      ``audio_url`` is supplied and an ASR provider is available:
-       - Groq Whisper (``GROQ_API_KEY``) — ``whisper-large-v3-turbo``
+       - Groq Whisper (``GROQ_API_KEY``) — ``whisper-large-v3``
        - OpenAI Whisper (``OPENAI_API_KEY``) — ``whisper-1``
        - Deepgram (``DEEPGRAM_API_KEY``) — ``nova-2``
        - Local ``faster-whisper`` (when installed in Docker ML worker)
@@ -657,7 +657,7 @@ async def transcribe_audio(
         return "", [], [], 0.0
 
     if provider == "groq":
-        model = cfg.asr_model.strip() or "whisper-large-v3-turbo"
+        model = cfg.asr_model.strip() or "whisper-large-v3"
         words, segments, dur = await _transcribe_openai_compatible(
             url="https://api.groq.com/openai/v1/audio/transcriptions",
             api_key=cfg.groq_api_key.strip(),
