@@ -1,0 +1,22 @@
+# Dev/test caches & non-runtime directories (mirrors vercel.json excludeFiles)
+tests/
+docs/
+alembic/
+alembic.ini
+migrations/
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Local tooling & docs
+Dockerfile
+.dockerignore
+docker-compose.yml
+REFACTORING_GUIDE.md
+REFACTORING_SUMMARY.md
+README.md
+
+# Environment files
+.env
+.env.*
