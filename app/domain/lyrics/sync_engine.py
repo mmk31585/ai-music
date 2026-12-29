@@ -34,7 +34,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.config import Settings, settings as default_settings
+from app.config import Settings
+from app.config import settings as default_settings
 from app.domain.intelligence.schemas import LyricsSyncRequest, LyricsSyncResponse
 from app.domain.lyrics.audio_envelope import (
     AudioEnvelope,
@@ -198,7 +199,8 @@ def map_official_text_onto_lrc(
             for oi, li in zip(range(i1, i2), range(j1, j2)):
                 sim = difflib.SequenceMatcher(None, norm_off[oi], norm_lrc[li]).ratio()
                 if sim >= 0.55:
-                    mapped.append(f"{format_lrc_timestamp(lrc_entries[li][0])} {official_lines[oi]}")
+                    ts = format_lrc_timestamp(lrc_entries[li][0])
+                    mapped.append(f"{ts} {official_lines[oi]}")
                     matched_count += 1
                 else:
                     return synced_lrc
@@ -295,7 +297,9 @@ async def fetch_lrclib(
                 if res.status_code == 200:
                     data = res.json()
                     if isinstance(data, dict):
-                        sc = score_lrclib_candidate(data, title, artist, duration_seconds, plain_text)
+                        sc = score_lrclib_candidate(
+                            data, title, artist, duration_seconds, plain_text
+                        )
                         synced = str(data.get("syncedLyrics") or "").strip()
                         plain = str(data.get("plainLyrics") or "").strip()
                         if sc >= 55.0 and synced:
@@ -313,7 +317,9 @@ async def fetch_lrclib(
                 continue
             seen_queries.add(query)
             try:
-                res = await http.get("https://lrclib.net/api/search", params={"q": query}, headers=headers)
+                res = await http.get(
+                    "https://lrclib.net/api/search", params={"q": query}, headers=headers
+                )
                 if res.status_code != 200:
                     continue
                 items = res.json()
@@ -404,7 +410,11 @@ async def download_audio_bytes(
             resp.raise_for_status()
             content_type = resp.headers.get("content-type", "audio/mpeg").split(";")[0].strip()
             content_length = resp.headers.get("content-length")
-            if content_length and content_length.isdigit() and int(content_length) > cfg.audio_max_bytes:
+            if (
+                content_length
+                and content_length.isdigit()
+                and int(content_length) > cfg.audio_max_bytes
+            ):
                 raise ValueError(f"Audio exceeds max allowed size ({cfg.audio_max_bytes} bytes)")
 
             chunks: list[bytes] = []
@@ -412,7 +422,9 @@ async def download_audio_bytes(
             async for chunk in resp.aiter_bytes(chunk_size=65536):
                 total += len(chunk)
                 if total > cfg.audio_max_bytes:
-                    raise ValueError(f"Audio exceeds max allowed size ({cfg.audio_max_bytes} bytes)")
+                    raise ValueError(
+                        f"Audio exceeds max allowed size ({cfg.audio_max_bytes} bytes)"
+                    )
                 chunks.append(chunk)
             filename = _infer_audio_filename(str(resp.url), content_type)
             return b"".join(chunks), filename, content_type
@@ -426,7 +438,9 @@ async def download_audio_bytes(
 # ── Tier 2: Cloud ASR providers & local faster-whisper ─────────────────
 
 
-def _parse_openai_compatible_words(payload: dict[str, object]) -> tuple[list[TimedWord], list[tuple[float, float, str]]]:
+def _parse_openai_compatible_words(
+    payload: dict[str, object],
+) -> tuple[list[TimedWord], list[tuple[float, float, str]]]:
     """Parse word & segment timings from Groq/OpenAI ``verbose_json`` response."""
     words: list[TimedWord] = []
     raw_words = payload.get("words")
@@ -468,7 +482,9 @@ def _parse_openai_compatible_words(payload: dict[str, object]) -> tuple[list[Tim
     return words, segments
 
 
-def _parse_deepgram_words(payload: dict[str, object]) -> tuple[list[TimedWord], list[tuple[float, float, str]]]:
+def _parse_deepgram_words(
+    payload: dict[str, object],
+) -> tuple[list[TimedWord], list[tuple[float, float, str]]]:
     """Parse word timings from Deepgram ``/v1/listen`` response."""
     results = payload.get("results")
     if not isinstance(results, dict):
@@ -508,7 +524,9 @@ def _parse_deepgram_words(payload: dict[str, object]) -> tuple[list[TimedWord], 
     return words, segments
 
 
-def _render_segments_as_lrc(segments: list[tuple[float, float, str]], lead_in_seconds: float) -> str:
+def _render_segments_as_lrc(
+    segments: list[tuple[float, float, str]], lead_in_seconds: float
+) -> str:
     out: list[str] = []
     prev = -1.0
     for start, _end, text in segments:
@@ -627,7 +645,11 @@ def _transcribe_local_whisper(
         )
         seg_iter, info = model.transcribe(
             tmp_path,
-            language=(language if language and language != "auto" else cfg.whisper_language_hint or None),
+            language=(
+                language
+                if language and language != "auto"
+                else cfg.whisper_language_hint or None
+            ),
             word_timestamps=True,
             vad_filter=False,
         )
@@ -912,7 +934,9 @@ async def sync_lyrics(
                         source="asr_forced_align",
                         language=language,
                         line_count=line_count,
-                        message=f"Generated synced lyrics directly from audio via {provider_used} ASR",
+                        message=(
+                            f"Generated synced lyrics directly from audio via {provider_used} ASR"
+                        ),
                         confidence=0.65,
                         anchored_ratio=1.0,
                         audio_analyzed=True,
@@ -922,7 +946,11 @@ async def sync_lyrics(
                     )
         except Exception as exc:
             asr_error = str(exc)
-            logger.warning("ASR transcription failed during lyrics sync (%s): %s", asr_provider_ready, exc)
+            logger.warning(
+                "ASR transcription failed during lyrics sync (%s): %s",
+                asr_provider_ready,
+                exc,
+            )
 
     # ── Tier 4: Real audio energy/silence envelope fallback ────────
     if audio_bytes and source_text:
@@ -940,7 +968,10 @@ async def sync_lyrics(
                     f" breaks={len(envelope.breaks)})"
                 ]
                 if not asr_configured:
-                    reason_bits.append("configure GROQ_API_KEY/OPENAI_API_KEY/DEEPGRAM_API_KEY for exact word alignment")
+                    reason_bits.append(
+                        "configure GROQ_API_KEY/OPENAI_API_KEY/DEEPGRAM_API_KEY"
+                        " for exact word alignment"
+                    )
                 elif asr_error:
                     reason_bits.append(f"ASR fallback used after error: {asr_error}")
                 return LyricsSyncResponse(
@@ -969,8 +1000,9 @@ async def sync_lyrics(
                 msg = f"Audio download failed ({download_error}); used text-weighted fallback"
             elif not asr_configured:
                 msg = (
-                    "Stanza-aware weighted LRC generated (audio format unsupported for pure-Python envelope;"
-                    " configure GROQ_API_KEY/OPENAI_API_KEY/DEEPGRAM_API_KEY for word alignment)"
+                    "Stanza-aware weighted LRC generated (audio format unsupported for"
+                    " pure-Python envelope; configure GROQ_API_KEY/OPENAI_API_KEY/"
+                    "DEEPGRAM_API_KEY for word alignment)"
                 )
             else:
                 msg = "Stanza-aware weighted LRC generated (ASR unavailable)"

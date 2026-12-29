@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-import json
 import math
 import struct
 import wave
@@ -193,8 +192,11 @@ async def test_sync_lyrics_tier2_groq_whisper_word_alignment() -> None:
             return httpx.Response(200, content=fake_audio, headers={"content-type": "audio/mpeg"})
         if request.url.host == "api.groq.com":
             body = request.content.decode("utf-8", errors="ignore")
+            # Groq ASR defaults to whisper-large-v3 (not turbo) for higher Persian accuracy.
             if "whisper-large-v3-turbo" in body:
                 captured_models.append("whisper-large-v3-turbo")
+            elif "whisper-large-v3" in body:
+                captured_models.append("whisper-large-v3")
             return httpx.Response(
                 200,
                 json={
@@ -227,7 +229,7 @@ async def test_sync_lyrics_tier2_groq_whisper_word_alignment() -> None:
             http_client=client,
         )
 
-    assert captured_models == ["whisper-large-v3-turbo"]
+    assert captured_models == ["whisper-large-v3"]
     assert resp.source == "asr_forced_align"
     assert resp.alignment_quality == "audio_word_aligned"
     assert resp.asr_provider == "groq"
@@ -245,7 +247,9 @@ async def test_sync_lyrics_tier2_openai_segment_fallback() -> None:
         if request.url.host == "lrclib.net":
             return httpx.Response(404)
         if request.url.host == "cdn.example.com":
-            return httpx.Response(200, content=b"audio-bytes", headers={"content-type": "audio/mpeg"})
+            return httpx.Response(
+                200, content=b"audio-bytes", headers={"content-type": "audio/mpeg"}
+            )
         if request.url.host == "api.openai.com":
             return httpx.Response(
                 200,

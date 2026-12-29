@@ -291,7 +291,10 @@ def _find_line_candidates(
     ]
     expected_center = int(round((line_idx / float(max(1, total_lines))) * n_words))
     local_radius = max(10, win_len * 3)
-    for s in range(max(0, expected_center - local_radius), min(n_words, expected_center + local_radius + 1)):
+    for s in range(
+        max(0, expected_center - local_radius),
+        min(n_words, expected_center + local_radius + 1),
+    ):
         if len(top_starts) >= 60:
             break
         top_starts.append(s)
@@ -319,7 +322,9 @@ def _find_line_candidates(
                 best_ej = ej
 
         if best_for_start >= min_score:
-            candidates_by_start[si] = _Candidate(start_idx=si, end_idx=best_ej, score=best_for_start)
+            candidates_by_start[si] = _Candidate(
+                start_idx=si, end_idx=best_ej, score=best_for_start
+            )
 
     if not candidates_by_start:
         return []

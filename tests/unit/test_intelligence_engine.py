@@ -167,8 +167,22 @@ def test_internal_v1_context_and_recommendations_endpoints() -> None:
             "context_id": ctx["context_id"],
             "limit": 2,
             "candidates": [
-                {"track_id": "t1", "artist_id": "a1", "genres": ["ambient"], "moods": ["calm"], "energy": 0.3, "valence": 0.6},
-                {"track_id": "t2", "artist_id": "a2", "genres": ["classical"], "moods": ["focused"], "energy": 0.35, "valence": 0.5},
+                {
+                    "track_id": "t1",
+                    "artist_id": "a1",
+                    "genres": ["ambient"],
+                    "moods": ["calm"],
+                    "energy": 0.3,
+                    "valence": 0.6,
+                },
+                {
+                    "track_id": "t2",
+                    "artist_id": "a2",
+                    "genres": ["classical"],
+                    "moods": ["focused"],
+                    "energy": 0.35,
+                    "valence": 0.5,
+                },
             ],
         },
     )
@@ -629,4 +643,105 @@ def test_internal_v1_recommendations_time_of_day_cache_isolation() -> None:
     assert night_data["cache_hit"] is False
     assert night_data["tracks"][0]["track_id"] == "tod-n"
     assert night_data["tracks"][0]["reason"] == "مناسب حال‌وهوای شبانه"
+
+
+def test_taste_profiler_empty_history() -> None:
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+
+    fresh = build_taste_profile("u-empty", [], now=now)
+    assert fresh.user_id == "u-empty"
+    assert fresh.profile_version == 1
+    assert fresh.preferred_genres == {}
+    assert fresh.preferred_artists == {}
+    assert fresh.preferred_moods == {}
+    assert fresh.skipped_tracks == {}
+    assert fresh.skipped_artists == {}
+    assert fresh.repeat_artists == {}
+    assert fresh.one_off_artists == {}
+    assert fresh.avg_energy == 0.55
+    assert fresh.avg_valence == 0.55
+    assert fresh.discovery_preference == 0.4
+    assert fresh.familiarity_preference == 0.6
+    assert fresh.confidence == 0.0
+    assert fresh.updated_at == now
+
+    existing = TasteProfile(
+        user_id="u-empty",
+        profile_version=3,
+        preferred_genres={"pop": 1.0},
+        avg_energy=0.72,
+        avg_valence=0.68,
+        discovery_preference=0.25,
+        familiarity_preference=0.75,
+        updated_at=now - timedelta(days=7),
+    )
+    rebuilt = build_taste_profile("u-empty", [], existing=existing, now=now)
+    assert rebuilt.profile_version == 4
+    assert rebuilt.preferred_genres == {}
+    assert rebuilt.avg_energy == 0.72
+    assert rebuilt.avg_valence == 0.68
+    assert rebuilt.discovery_preference == 0.25
+    assert rebuilt.familiarity_preference == 0.75
+    assert rebuilt.confidence == 0.0
+    assert rebuilt.updated_at == now
+
+
+def test_taste_profiler_all_skipped_profile() -> None:
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    events = [
+        ListeningEvent(
+            event_id="s1",
+            user_id="u-skipper",
+            track_id="t-skip-1",
+            event_type="skip",
+            artist_id="a-skip-1",
+            genres=["pop"],
+            moods=["uplifting"],
+            energy=0.8,
+            valence=0.9,
+            occurred_at=now - timedelta(hours=2),
+        ),
+        ListeningEvent(
+            event_id="s2",
+            user_id="u-skipper",
+            track_id="t-skip-2",
+            event_type="early_skip",
+            artist_id="a-skip-1",
+            genres=["rock"],
+            moods=["energetic"],
+            energy=0.9,
+            valence=0.4,
+            occurred_at=now - timedelta(hours=1),
+        ),
+        ListeningEvent(
+            event_id="s3",
+            user_id="u-skipper",
+            track_id="t-dislike",
+            event_type="dislike",
+            artist_id="a-skip-2",
+            genres=["metal"],
+            moods=["aggressive"],
+            energy=0.95,
+            valence=0.2,
+            occurred_at=now,
+        ),
+    ]
+
+    profile = build_taste_profile("u-skipper", events, now=now)
+    assert profile.user_id == "u-skipper"
+    assert profile.preferred_genres == {}
+    assert profile.preferred_artists == {}
+    assert profile.preferred_moods == {}
+    assert profile.repeat_artists == {}
+    assert profile.one_off_artists == {}
+    assert set(profile.skipped_tracks.keys()) == {"t-skip-1", "t-skip-2", "t-dislike"}
+    assert set(profile.skipped_artists.keys()) == {"a-skip-1", "a-skip-2"}
+    assert profile.skipped_tracks["t-dislike"] == 1.0
+    assert profile.skipped_artists["a-skip-2"] == 1.0
+    assert all(0.0 < v <= 1.0 for v in profile.skipped_tracks.values())
+    assert all(0.0 < v <= 1.0 for v in profile.skipped_artists.values())
+    # Negative-only events must not skew positive energy/valence averages.
+    assert profile.avg_energy == 0.55
+    assert profile.avg_valence == 0.55
+    assert profile.confidence == round(3 / 30.0, 3)
 
