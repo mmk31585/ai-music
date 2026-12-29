@@ -18,7 +18,7 @@ app = FastAPI(
 # ── CORS ───────────────────────────────────────────────────────────────
 # Internal service: allow only the Go backend's origin.
 _allowed_origin = (
-    settings.go_backend_callback_url.rstrip("/api/v1").rstrip("/")
+    settings.go_backend_callback_url.removesuffix("/api/v1").rstrip("/")
     if settings.go_backend_callback_url
     else "http://localhost:8080"
 )
@@ -40,11 +40,19 @@ MAX_PAYLOAD_BYTES = 2_097_152  # 2 MB
 async def limit_payload_size(request: Request, call_next):
     if request.method in ("POST", "PUT", "PATCH"):
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > MAX_PAYLOAD_BYTES:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Request body too large (max 2 MB)"},
-            )
+        if content_length:
+            try:
+                content_length_value = int(content_length)
+            except ValueError:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length header"},
+                )
+            if content_length_value > MAX_PAYLOAD_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request body too large (max 2 MB)"},
+                )
     return await call_next(request)
 
 
