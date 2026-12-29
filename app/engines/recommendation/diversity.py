@@ -1,9 +1,15 @@
 from __future__ import annotations
 
-import math
 from dataclasses import replace
 
 from app.domain.intelligence.schemas import TrackCandidate
+from app.engines.recommendation.continuation import (
+    cosine_similarity as _cosine_similarity,
+)
+from app.engines.recommendation.continuation import (
+    genre_affinity,
+    tempo_similarity,
+)
 from app.engines.recommendation.ranker import ScoredCandidate, is_adjacent_genre
 
 DEFAULT_BATCH_WINDOW = 20
@@ -11,20 +17,9 @@ EXPLORATION_REASON_CODE = "EXPLORATION_OUTSIDE_HABIT"
 EXPLORATION_REASON_FA = "کشف تازه بیرون از عادت"
 
 
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    if len(a) != len(b) or not a:
-        return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=False))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
-
-
 def track_similarity(a: TrackCandidate, b: TrackCandidate) -> float:
     """Estimate similarity using embeddings when present, otherwise metadata overlap."""
-    if a.embedding and b.embedding:
+    if a.embedding and b.embedding and len(a.embedding) == len(b.embedding):
         return _cosine_similarity(a.embedding, b.embedding)
 
     sim = 0.0
@@ -33,12 +28,23 @@ def track_similarity(a: TrackCandidate, b: TrackCandidate) -> float:
     if a.album_id and a.album_id == b.album_id:
         sim += 0.25
 
-    ga, gb = {g.lower() for g in a.genres}, {g.lower() for g in b.genres}
-    if ga and gb:
-        sim += 0.20 * (len(ga & gb) / len(ga | gb))
+    if a.genres and b.genres:
+        g_sim, _ = genre_affinity(a.genres, b.genres)
+        sim += 0.20 * g_sim
+
+    ma, mb = {m.lower() for m in a.moods if m}, {m.lower() for m in b.moods if m}
+    if ma and mb:
+        sim += 0.12 * (len(ma & mb) / len(ma | mb))
+
+    t_sim = tempo_similarity(a.tempo, b.tempo)
+    if t_sim is not None:
+        sim += 0.08 * t_sim
 
     if a.energy is not None and b.energy is not None:
         sim += 0.10 * max(0.0, 1.0 - abs(a.energy - b.energy) * 2.0)
+
+    if a.valence is not None and b.valence is not None:
+        sim += 0.06 * max(0.0, 1.0 - abs(a.valence - b.valence) * 2.0)
 
     return max(0.0, min(1.0, sim))
 
@@ -332,10 +338,24 @@ def balance_zones(
             picks.append(item)
             seen_ids.add(item.candidate.track_id)
 
-    # Top up with exploration items only if core pool is smaller than core_limit
-    if len(picks) < core_limit:
-        for item in exploration_pool:
-            if len(picks) >= core_limit:
+    # Top up with exploration items if core pool lacks enough items OR distinct artist
+    # capacity to fill core_limit without violating max_per_artist / consecutive spacing.
+    def _artist_capacity(items: list[ScoredCandidate]) -> int:
+        counts: dict[str, int] = {}
+        unlimited = 0
+        for it in items:
+            aid = it.candidate.artist_id
+            if not aid:
+                unlimited += 1
+            else:
+                counts[aid] = counts.get(aid, 0) + 1
+        return unlimited + sum(min(c, max_per_artist) for c in counts.values())
+
+    if len(picks) < core_limit or _artist_capacity(picks) < core_limit:
+        reserve_count = min(target_explore, len(exploration_pool))
+        overflow_explore = exploration_pool[reserve_count:] + exploration_pool[:reserve_count]
+        for item in overflow_explore:
+            if len(picks) >= core_limit and _artist_capacity(picks) >= core_limit:
                 break
             if item.candidate.track_id not in seen_ids:
                 picks.append(item)

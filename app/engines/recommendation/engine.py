@@ -11,6 +11,7 @@ from app.domain.intelligence.schemas import (
     TimeOfDay,
     TrackCandidate,
 )
+from app.engines.recommendation.continuation import build_seed_intent, canonicalize_genres
 from app.engines.recommendation.diversity import balance_zones
 from app.engines.recommendation.ranker import score_candidates
 
@@ -35,9 +36,15 @@ class RecommendationEngine:
         time_of_day: TimeOfDay | None = None,
         exploration_ratio: float | None = None,
         now: datetime | None = None,
+        seed_tracks: list[TrackCandidate] | None = None,
+        artist_cooccurrence: dict[str, dict[str, float]] | None = None,
+        mode: str = "standard",
     ) -> RecommendationResponse:
         rec_id = str(uuid.uuid4())
+        seeds = list(seed_tracks or [])
         excluded = set(exclude_track_ids or [])
+        if seeds and mode in ("radio", "playlist_completion"):
+            excluded.update(s.track_id for s in seeds if s.track_id)
         pool = [c for c in candidates if c.track_id not in excluded]
 
         if not pool:
@@ -48,27 +55,53 @@ class RecommendationEngine:
                 model_version=self.MODEL_VERSION,
                 context_summary=intent.summary,
                 tracks=[],
+                mode=mode,
             )
 
-        effective_tod = time_of_day or intent.time_of_day
+        effective_intent = intent
+        if seeds and (
+            intent.intent == "contextual_discovery"
+            and not intent.activity
+            and intent.mood in ([], ["balanced"])
+            and not intent.desired_genres
+        ):
+            effective_intent = build_seed_intent(seeds, base_intent=None)
+            if intent.time_of_day and effective_intent.time_of_day is None:
+                effective_intent.time_of_day = intent.time_of_day
+
+        effective_tod = time_of_day or effective_intent.time_of_day
         ranked = score_candidates(
             pool,
-            intent=intent,
+            intent=effective_intent,
             profile=profile,
             strategy=strategy,
             time_of_day=effective_tod,
             now=now,
+            seed_tracks=seeds or None,
+            artist_cooccurrence=artist_cooccurrence,
+            mode=mode,
         )
 
+        # Compute embedding coverage and fallback usage for observability
+        embedding_coverage: float | None = None
+        used_metadata_fallback = False
+        if seeds:
+            all_ref = [*seeds, *pool]
+            with_emb = sum(1 for t in all_ref if t.embedding)
+            embedding_coverage = round(with_emb / max(1, len(all_ref)), 3)
+            seed_with_emb = sum(1 for s in seeds if s.embedding)
+            cand_with_emb = sum(1 for c in pool if c.embedding)
+            used_metadata_fallback = seed_with_emb == 0 or cand_with_emb == 0
+
         preferred_genres = (
-            set(profile.preferred_genres.keys())
+            canonicalize_genres(profile.preferred_genres.keys())
             if profile and profile.preferred_genres
-            else set(intent.desired_genres)
+            else canonicalize_genres(effective_intent.desired_genres)
         )
         selected = balance_zones(
             ranked,
             limit=limit,
-            discovery_level=intent.discovery_level,
+            discovery_level=effective_intent.discovery_level,
             mmr_lambda=mmr_lambda,
             max_per_artist=max_per_artist,
             max_per_album=max_per_album,
@@ -92,6 +125,8 @@ class RecommendationEngine:
                 freshness_score=sc.freshness_score,
                 repeat_affinity_score=sc.repeat_affinity_score,
                 skip_penalty=sc.skip_penalty,
+                matched_on=list(sc.matched_on or []),
+                seed_similarity_score=sc.seed_similarity_score,
             )
             for idx, (sc, div_score) in enumerate(selected)
         ]
@@ -101,6 +136,9 @@ class RecommendationEngine:
             context_id=context_id,
             strategy=strategy,
             model_version=self.MODEL_VERSION,
-            context_summary=intent.summary,
+            context_summary=effective_intent.summary,
             tracks=items,
+            used_metadata_fallback=used_metadata_fallback,
+            embedding_coverage=embedding_coverage,
+            mode=mode,
         )

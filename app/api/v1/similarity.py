@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, field_validator, model_validator
@@ -108,12 +109,16 @@ class SimilarTracksResponse(BaseModel):
     tracks: list[SimilarTrackResponse]
     seed_track_id: str = ""
     total_candidates: int = 0
+    used_metadata_fallback: bool = False
 
 
 class SimilarFromSetRequest(BaseModel):
     track_ids: list[str]
     limit: int = 20
     exclude: list[str] = []
+    seed_metadata: list[dict[str, Any]] = []
+    fallback_candidates: list[dict[str, Any]] = []
+    max_per_artist: int = 2
 
     @field_validator("track_ids")
     @classmethod
@@ -314,6 +319,9 @@ async def get_similar_to_track_set(
             track_ids=req.track_ids,
             limit=limit,
             exclude_track_ids=req.exclude,
+            seed_metadata=req.seed_metadata or None,
+            fallback_candidates=req.fallback_candidates or None,
+            max_per_artist=max(1, req.max_per_artist),
         )
     except SeedTrackNotFoundError as exc:
         raise HTTPException(
@@ -337,6 +345,7 @@ async def get_similar_to_track_set(
         ],
         seed_track_id=result.seed_track_id,
         total_candidates=result.total_candidates,
+        used_metadata_fallback=result.used_metadata_fallback,
     )
 
 

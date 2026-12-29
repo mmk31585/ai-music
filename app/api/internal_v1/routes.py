@@ -13,6 +13,7 @@ from app.domain.intelligence.schemas import (
     ContextParseRequest,
     ContextPatchRequest,
     ContextSession,
+    ContinuationRequest,
     EnergyRange,
     FeedbackRequest,
     FeedbackResponse,
@@ -83,7 +84,9 @@ async def parse_context(req: ContextParseRequest) -> ContextSession:
         source=intent.source,
         model_used=intent.model_used,
         summary=intent.summary,
-        time_of_day=req.time_of_day,
+        time_of_day=req.time_of_day or intent.time_of_day,
+        language_hint=intent.language_hint,
+        matched_signals=intent.matched_signals,
         expires_at=datetime.now(UTC) + timedelta(seconds=settings.context_session_ttl_seconds),
     )
     await store.save_context(session)
@@ -101,7 +104,12 @@ async def patch_context(context_id: str, req: ContextPatchRequest) -> ContextSes
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error": {"code": "CONTEXT_NOT_FOUND", "message": "Context session expired or not found"}},
+            detail={
+                "error": {
+                    "code": "CONTEXT_NOT_FOUND",
+                    "message": "Context session expired or not found",
+                }
+            },
         )
 
     if req.activity is not None:
@@ -161,7 +169,13 @@ async def create_recommendations(req: RecommendationRequest) -> RecommendationRe
             avoid=context_session.avoid,
             desired_genres=context_session.desired_genres,
             confidence=context_session.confidence,
-            source="manual" if context_session.source == "manual" else "llm" if context_session.source == "llm" else "heuristic_fallback",
+            source=(
+                "manual"
+                if context_session.source == "manual"
+                else "llm"
+                if context_session.source == "llm"
+                else "heuristic_fallback"
+            ),
             model_used=context_session.model_used,
             summary=context_session.summary,
             time_of_day=context_session.time_of_day,
@@ -181,15 +195,20 @@ async def create_recommendations(req: RecommendationRequest) -> RecommendationRe
 
     profile = req.taste_profile or await store.get_profile(req.user_id)
 
-    # Cache lookup keyed by user + strategy + context + behavioral signals
+    # Cache lookup keyed by user + strategy + mode + context + seeds + behavioral signals
     cache_key_payload = {
         "u": req.user_id,
         "s": req.strategy,
+        "m": req.mode,
         "l": req.limit,
         "tod": effective_time_of_day,
         "exp": req.exploration_ratio,
         "ctx": intent.model_dump(mode="json"),
         "ex": sorted(req.exclude_track_ids),
+        "seeds": [s.track_id for s in req.seed_tracks],
+        "cooc": sorted(
+            (src, sorted(targets.items())) for src, targets in req.artist_cooccurrence.items()
+        ),
         "c": [
             f"{c.track_id}:{c.play_count}:{c.repeat_count}:{c.skip_count}:{int(c.is_skipped)}"
             for c in req.candidates
@@ -219,6 +238,9 @@ async def create_recommendations(req: RecommendationRequest) -> RecommendationRe
         time_of_day=effective_time_of_day,
         exploration_ratio=req.exploration_ratio,
         now=req.now,
+        seed_tracks=req.seed_tracks,
+        artist_cooccurrence=req.artist_cooccurrence,
+        mode=req.mode,
     )
 
     await cache.set(
@@ -227,6 +249,110 @@ async def create_recommendations(req: RecommendationRequest) -> RecommendationRe
         ttl_seconds=settings.recommendation_cache_ttl_seconds,
     )
     return resp
+
+
+@router.post(
+    "/radio/continue",
+    response_model=RecommendationResponse,
+    dependencies=[Depends(require_internal_token)],
+    tags=["intelligence-recommendations"],
+)
+async def continue_radio(req: ContinuationRequest) -> RecommendationResponse:
+    """Continue a radio stream from seed track(s) with cold-start metadata fallback."""
+    context_session = await store.get_context(req.context_id) if req.context_id else None
+    if req.context is not None:
+        intent = req.context
+    elif context_session is not None:
+        intent = MusicIntent(
+            intent=context_session.intent,
+            activity=context_session.activity,
+            mood=context_session.mood,
+            target_energy=context_session.target_energy,
+            target_valence=context_session.target_valence,
+            discovery_level=context_session.discovery_level,
+            familiarity=context_session.familiarity,
+            avoid=context_session.avoid,
+            desired_genres=context_session.desired_genres,
+            summary=context_session.summary,
+            time_of_day=context_session.time_of_day,
+        )
+    elif req.message:
+        intent = await llm_router.parse_intent(req.message)
+    else:
+        intent = MusicIntent()
+
+    effective_tod = req.time_of_day or intent.time_of_day
+    profile = req.taste_profile or await store.get_profile(req.user_id)
+    return rec_engine.recommend(
+        candidates=req.candidates,
+        intent=intent,
+        profile=profile,
+        strategy="context_aware",
+        limit=req.limit,
+        exclude_track_ids=req.exclude_track_ids,
+        max_per_artist=req.max_per_artist,
+        max_per_album=req.max_per_album,
+        mmr_lambda=req.mmr_lambda,
+        context_id=req.context_id or (context_session.context_id if context_session else None),
+        time_of_day=effective_tod,
+        exploration_ratio=req.exploration_ratio,
+        now=req.now,
+        seed_tracks=req.seed_tracks,
+        artist_cooccurrence=req.artist_cooccurrence,
+        mode="radio",
+    )
+
+
+@router.post(
+    "/playlists/complete",
+    response_model=RecommendationResponse,
+    dependencies=[Depends(require_internal_token)],
+    tags=["intelligence-recommendations"],
+)
+async def complete_playlist(req: ContinuationRequest) -> RecommendationResponse:
+    """Suggest smart playlist completions with cold-start fallback and artist diversity."""
+    context_session = await store.get_context(req.context_id) if req.context_id else None
+    if req.context is not None:
+        intent = req.context
+    elif context_session is not None:
+        intent = MusicIntent(
+            intent=context_session.intent,
+            activity=context_session.activity,
+            mood=context_session.mood,
+            target_energy=context_session.target_energy,
+            target_valence=context_session.target_valence,
+            discovery_level=context_session.discovery_level,
+            familiarity=context_session.familiarity,
+            avoid=context_session.avoid,
+            desired_genres=context_session.desired_genres,
+            summary=context_session.summary,
+            time_of_day=context_session.time_of_day,
+        )
+    elif req.message:
+        intent = await llm_router.parse_intent(req.message)
+    else:
+        intent = MusicIntent()
+
+    effective_tod = req.time_of_day or intent.time_of_day
+    profile = req.taste_profile or await store.get_profile(req.user_id)
+    return rec_engine.recommend(
+        candidates=req.candidates,
+        intent=intent,
+        profile=profile,
+        strategy="context_aware",
+        limit=req.limit,
+        exclude_track_ids=req.exclude_track_ids,
+        max_per_artist=req.max_per_artist,
+        max_per_album=req.max_per_album,
+        mmr_lambda=req.mmr_lambda,
+        context_id=req.context_id or (context_session.context_id if context_session else None),
+        time_of_day=effective_tod,
+        exploration_ratio=req.exploration_ratio,
+        now=req.now,
+        seed_tracks=req.seed_tracks,
+        artist_cooccurrence=req.artist_cooccurrence,
+        mode="playlist_completion",
+    )
 
 
 @router.post(

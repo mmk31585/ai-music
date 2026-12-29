@@ -44,6 +44,8 @@ class MusicIntent(BaseModel):
     model_used: str = "heuristic-v1"
     summary: str = ""
     time_of_day: TimeOfDay | None = None
+    language_hint: str | None = None
+    matched_signals: list[str] = Field(default_factory=list)
 
 
 class ContextParseRequest(BaseModel):
@@ -75,6 +77,8 @@ class ContextSession(BaseModel):
     model_used: str = "heuristic-v1"
     summary: str = ""
     time_of_day: TimeOfDay | None = None
+    language_hint: str | None = None
+    matched_signals: list[str] = Field(default_factory=list)
     expires_at: datetime
 
 
@@ -168,6 +172,8 @@ class TrackCandidate(BaseModel):
     is_skipped: bool = False
     is_collaborative_hit: bool = False
     collaborative_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    cooccurrence_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    related_artist_ids: list[str] = Field(default_factory=list)
 
 
 class RecommendationRequest(BaseModel):
@@ -186,6 +192,31 @@ class RecommendationRequest(BaseModel):
         "new_music_exploration",
         "focus_session",
     ] = "context_aware"
+    limit: int = Field(default=20, ge=1, le=100)
+    max_per_artist: int = Field(default=2, ge=1, le=10)
+    max_per_album: int = Field(default=2, ge=1, le=10)
+    mmr_lambda: float = Field(default=0.72, ge=0.0, le=1.0)
+    time_of_day: TimeOfDay | None = None
+    exploration_ratio: float | None = Field(default=None, ge=0.0, le=0.5)
+    now: datetime | None = None
+    seed_tracks: list[TrackCandidate] = Field(default_factory=list)
+    artist_cooccurrence: dict[str, dict[str, float]] = Field(default_factory=dict)
+    mode: Literal["standard", "radio", "playlist_completion"] = "standard"
+
+
+class ContinuationRequest(BaseModel):
+    """Request payload for radio seed continuation or smart playlist completion."""
+
+    user_id: str = "anonymous"
+    session_id: str = "default"
+    context_id: str | None = None
+    context: MusicIntent | None = None
+    message: str | None = None
+    taste_profile: TasteProfile | None = None
+    seed_tracks: list[TrackCandidate] = Field(default_factory=list)
+    candidates: list[TrackCandidate] = Field(default_factory=list)
+    exclude_track_ids: list[str] = Field(default_factory=list)
+    artist_cooccurrence: dict[str, dict[str, float]] = Field(default_factory=dict)
     limit: int = Field(default=20, ge=1, le=100)
     max_per_artist: int = Field(default=2, ge=1, le=10)
     max_per_album: int = Field(default=2, ge=1, le=10)
@@ -227,6 +258,8 @@ class RecommendationItem(BaseModel):
     freshness_score: float = 0.0
     repeat_affinity_score: float = 0.0
     skip_penalty: float = 0.0
+    matched_on: list[str] = Field(default_factory=list)
+    seed_similarity_score: float | None = None
 
 
 class RecommendationResponse(BaseModel):
@@ -237,6 +270,9 @@ class RecommendationResponse(BaseModel):
     context_summary: str = ""
     tracks: list[RecommendationItem] = Field(default_factory=list)
     cache_hit: bool = False
+    used_metadata_fallback: bool = False
+    embedding_coverage: float | None = None
+    mode: str = "standard"
 
 
 class FeedbackRequest(BaseModel):

@@ -7,6 +7,7 @@ from typing import Protocol
 
 from app.config import settings
 from app.domain.intelligence.schemas import EnergyRange, MusicIntent, ValenceRange
+from app.engines.intent.parser import parse_music_intent
 
 logger = logging.getLogger(__name__)
 
@@ -16,9 +17,9 @@ representing what they need RIGHT NOW (do NOT invent song names or track IDs).
 
 Return ONLY valid JSON with these exact keys:
 {
-  "intent": "emotional_reset | focus | energetic_boost | night_drive | comfort | contextual_discovery",
+  "intent": "emotional_reset|focus|energetic_boost|night_drive|comfort|contextual_discovery",
   "activity": string or null,
-  "mood": [strings like "calm", "nostalgic", "dreamy", "uplifting", "focused", "atmospheric", "relaxed"],
+  "mood": [strings like "calm", "nostalgic", "dreamy", "uplifting", "focused", "relaxed"],
   "target_energy": {"min": 0.0-1.0, "max": 0.0-1.0},
   "target_valence": {"min": 0.0-1.0, "max": 0.0-1.0},
   "discovery_level": 0.0-1.0,
@@ -37,133 +38,10 @@ class LLMProvider(Protocol):
 
 
 class HeuristicFallbackParser:
-    """Deterministic Persian + English intent extractor used when LLM is unavailable."""
+    """Deterministic Persian + Finglish + English intent extractor used when LLM is unavailable."""
 
     async def parse_intent(self, message: str, language: str = "fa") -> MusicIntent:
-        text = message.lower().strip()
-        moods: list[str] = []
-        avoid: list[str] = []
-        genres: list[str] = []
-        activity: str | None = None
-        intent = "contextual_discovery"
-        e_min, e_max = 0.35, 0.70
-        v_min, v_max = 0.35, 0.75
-        discovery = 0.40
-
-        # Activities
-        if any(k in text for k in ("رانندگی شب", "night drive", "driving at night", "جاده شب")):
-            activity = "night_driving"
-            intent = "night_drive"
-            moods.extend(["atmospheric", "cinematic"])
-            e_min, e_max = 0.40, 0.72
-            discovery = max(discovery, 0.65)
-        elif any(k in text for k in ("رانندگی", "drive", "driving", "جاده")):
-            activity = "driving"
-            moods.append("energetic")
-            e_min, e_max = 0.55, 0.85
-        elif any(k in text for k in ("مطالعه", "درس", "study", "studying", "تمرکز", "focus", "کار")):
-            activity = "studying" if any(k in text for k in ("مطالعه", "درس", "study")) else "working"
-            intent = "focus"
-            moods.extend(["calm", "focused"])
-            e_min, e_max = 0.18, 0.48
-            avoid.append("aggressive")
-            if any(k in text for k in ("بی‌کلام", "بی کلام", "instrumental", "no vocal")):
-                avoid.append("vocals")
-        elif any(k in text for k in ("ورزش", "باشگاه", "workout", "gym", "run", "running", "دویدن")):
-            activity = "workout"
-            intent = "energetic_boost"
-            moods.append("energetic")
-            e_min, e_max = 0.72, 1.0
-        elif any(k in text for k in ("خواب", "sleep", "استراحت", "relax", "خسته", "tired")):
-            activity = "relaxing"
-            intent = "emotional_reset"
-            moods.extend(["calm", "relaxed"])
-            e_min, e_max = 0.15, 0.45
-
-        # Moods
-        if any(k in text for k in ("آرام", "آروم", "calm", "chill", "peaceful", "ملایم")):
-            if "calm" not in moods:
-                moods.append("calm")
-            e_max = min(e_max, 0.55)
-        if any(k in text for k in ("شاد", "happy", "uplifting", "خوب", "پرانرژی")):
-            moods.append("uplifting")
-            v_min = max(v_min, 0.55)
-            v_max = max(v_max, 0.90)
-        if any(k in text for k in ("نوستالژ", "nostalg", "قدیمی", "خاطره")):
-            moods.append("nostalgic")
-        if any(k in text for k in ("رویا", "dreamy", "atmospheric", "فضاساز", "سینمایی", "cinematic")):
-            moods.append("atmospheric")
-        if any(k in text for k in ("پرانرژی", "انرژی", "energetic", "energy")):
-            e_min = max(e_min, 0.55)
-            e_max = max(e_max, 0.90)
-
-        # Avoidance / negative constraints
-        if any(k in text for k in ("غمگین نباش", "خیلی غمگین", "not sad", "no sad", "too sad")):
-            avoid.append("very_sad")
-            v_min = max(v_min, 0.42)
-        if any(k in text for k in ("خشن نباش", "تند نباش", "not aggressive", "no heavy", "ملایم")):
-            avoid.append("aggressive")
-            avoid.append("high_intensity")
-            e_max = min(e_max, 0.65)
-        if any(k in text for k in ("تکراری نباش", "همیشگی", "متفاوت", "جدید", "new", "discover", "different", "fresh")):
-            discovery = 0.80
-            avoid.append("recently_played")
-
-        # Genres
-        genre_map = {
-            "پاپ": "pop",
-            "pop": "pop",
-            "راک": "rock",
-            "rock": "rock",
-            "رپ": "hip-hop",
-            "هیپ هاپ": "hip-hop",
-            "hip hop": "hip-hop",
-            "الکترونیک": "electronic",
-            "electronic": "electronic",
-            "ایندی": "indie",
-            "indie": "indie",
-            "سنتی": "traditional",
-            "کلاسیک": "classical",
-            "classical": "classical",
-            "ambient": "ambient",
-            "امبینت": "ambient",
-            "jazz": "jazz",
-            "جز": "jazz",
-        }
-        for key, val in genre_map.items():
-            if key in text and val not in genres:
-                genres.append(val)
-
-        if not moods:
-            moods = ["balanced"]
-
-        summary = (
-            "پیشنهاد بر اساس حال‌وهوا و نیاز فعلی"
-            if language.startswith("fa")
-            else "Recommendations tailored to your current context"
-        )
-        if activity == "night_driving":
-            summary = "فضای اتمسفریک برای رانندگی شبانه" if language.startswith("fa") else "Atmospheric night driving mix"
-        elif intent == "focus":
-            summary = "آرام و مناسب تمرکز" if language.startswith("fa") else "Calm focus session"
-        elif intent == "emotional_reset":
-            summary = "ملایم برای رهایی از خستگی" if language.startswith("fa") else "Calming reset mix"
-
-        return MusicIntent(
-            intent=intent,
-            activity=activity,
-            mood=list(dict.fromkeys(moods)),
-            target_energy=EnergyRange(min=round(e_min, 2), max=round(max(e_min, e_max), 2)),
-            target_valence=ValenceRange(min=round(v_min, 2), max=round(max(v_min, v_max), 2)),
-            discovery_level=round(discovery, 2),
-            familiarity=round(1.0 - discovery, 2),
-            avoid=list(dict.fromkeys(avoid)),
-            desired_genres=genres,
-            confidence=0.68,
-            source="heuristic_fallback",
-            model_used="heuristic-v1",
-            summary=summary,
-        )
+        return parse_music_intent(message, language=language)
 
 
 class LiteLLMProvider:
@@ -259,7 +137,12 @@ def build_default_llm_router() -> LLMRouter:
     providers: list[LLMProvider] = []
     if settings.llm_enabled and settings.llm_model:
         # Resolve API key and base URL cleanly for external & local providers
-        api_key = settings.llm_api_key or settings.openrouter_api_key or settings.openai_api_key or None
+        api_key = (
+            settings.llm_api_key
+            or settings.openrouter_api_key
+            or settings.openai_api_key
+            or None
+        )
         base_url = settings.llm_base_url or (
             settings.ollama_base_url if settings.llm_model.startswith("ollama/") else None
         )

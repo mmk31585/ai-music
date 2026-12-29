@@ -21,6 +21,10 @@ import numpy as np
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.engines.recommendation.continuation import (
+    candidate_from_metadata_dict,
+    rank_metadata_candidates,
+)
 from app.infra.db.models import TrackEmbedding
 
 logger = logging.getLogger(__name__)
@@ -82,6 +86,7 @@ class SimilarityQueryResult:
     seed_track_id: str = ""
     seed_genre_ids: list[str] = field(default_factory=list)
     total_candidates: int = 0
+    used_metadata_fallback: bool = False
 
 
 # ── Service ───────────────────────────────────────────────────────────
@@ -203,32 +208,47 @@ class SimilarityService:
         limit: int = 20,
         genre_filter: list[str] | None = None,
         exclude_track_ids: list[str] | None = None,
+        seed_metadata: dict[str, Any] | None = None,
+        fallback_candidates: list[dict[str, Any]] | None = None,
+        max_per_artist: int = 2,
     ) -> SimilarityQueryResult:
         """Find tracks similar to a single seed track.
 
-        Process:
-        1. Look up the seed track's embedding and genre IDs.
-        2. Query pgvector HNSW for nearest neighbors (fetching extra
-           candidates for re-ranking room).
-        3. Apply genre-boost: tracks sharing at least one genre with the
-           seed get ``+GENRE_BOOST`` on their similarity score.
-        4. Apply ``exclude_track_ids`` filter (e.g. exclude tracks already
-           in the user's recent history).
-        5. Apply ``genre_filter`` if provided (hard filter, not a boost).
-        6. Sort by final score descending, truncate to ``limit``.
-
-        Args:
-            track_id: The seed track's UUID.
-            limit: Max results to return (default 20).
-            genre_filter: Optional hard genre filter — only tracks matching
-                ANY of these genre IDs are returned.
-            exclude_track_ids: Optional list of track IDs to exclude from
-                results.
-
-        Returns:
-            A ``SimilarityQueryResult`` with the ranked tracks.
+        Falls back to metadata/genre/mood/tempo/artist-cooccurrence ranking when
+        the seed track lacks an embedding or pgvector returns no candidates and
+        ``fallback_candidates`` is provided.
         """
-        seed_embedding, seed_genres = await self._get_seed_embedding(track_id)
+        try:
+            seed_embedding, seed_genres = await self._get_seed_embedding(track_id)
+        except SeedTrackNotFoundError:
+            if not fallback_candidates:
+                raise
+            seed_dict = dict(seed_metadata or {})
+            seed_dict.setdefault("track_id", track_id)
+            seed_cand = candidate_from_metadata_dict(seed_dict)
+            cand_objs = [candidate_from_metadata_dict(c) for c in fallback_candidates]
+            ranked = rank_metadata_candidates(
+                seeds=[seed_cand],
+                candidates=cand_objs,
+                limit=limit,
+                exclude_track_ids=set(exclude_track_ids or []),
+                genre_filter=genre_filter,
+                max_per_artist=max_per_artist,
+            )
+            return SimilarityQueryResult(
+                tracks=[
+                    SimilarTrack(
+                        track_id=c.track_id,
+                        similarity_score=round(score, 6),
+                        matched_on=tags,
+                    )
+                    for c, score, tags in ranked
+                ],
+                seed_track_id=track_id,
+                seed_genre_ids=seed_cand.genres,
+                total_candidates=len(cand_objs),
+                used_metadata_fallback=True,
+            )
 
         candidates = await self._query_nearest_neighbors(
             seed_embedding=seed_embedding,
@@ -237,6 +257,35 @@ class SimilarityService:
             genre_filter=genre_filter,
             limit=limit,
         )
+
+        if not candidates and fallback_candidates:
+            seed_dict = dict(seed_metadata or {})
+            seed_dict.setdefault("track_id", track_id)
+            seed_dict.setdefault("genre_ids", seed_genres)
+            seed_cand = candidate_from_metadata_dict(seed_dict)
+            cand_objs = [candidate_from_metadata_dict(c) for c in fallback_candidates]
+            ranked = rank_metadata_candidates(
+                seeds=[seed_cand],
+                candidates=cand_objs,
+                limit=limit,
+                exclude_track_ids=set(exclude_track_ids or []),
+                genre_filter=genre_filter,
+                max_per_artist=max_per_artist,
+            )
+            return SimilarityQueryResult(
+                tracks=[
+                    SimilarTrack(
+                        track_id=c.track_id,
+                        similarity_score=round(score, 6),
+                        matched_on=tags,
+                    )
+                    for c, score, tags in ranked
+                ],
+                seed_track_id=track_id,
+                seed_genre_ids=seed_genres,
+                total_candidates=len(cand_objs),
+                used_metadata_fallback=True,
+            )
 
         # ── Apply genre boost and build result ────────────────────
         scored: list[SimilarTrack] = []
@@ -273,47 +322,105 @@ class SimilarityService:
         track_ids: list[str],
         limit: int = 20,
         exclude_track_ids: list[str] | None = None,
+        seed_metadata: list[dict[str, Any]] | None = None,
+        fallback_candidates: list[dict[str, Any]] | None = None,
+        max_per_artist: int = 2,
     ) -> SimilarityQueryResult:
-        """Find tracks similar to MULTIPLE seed tracks (centroid approach).
+        """Find tracks similar to MULTIPLE seed tracks (centroid + cold-start fallback).
 
-        Averages the embeddings of all seed tracks into one centroid
-        vector, then queries pgvector for the nearest neighbors of that
-        centroid.  Genre boosting uses the union of all seed genre IDs.
-
-        This is what taste profile / Home feed recommendations will use
-        — a user's taste isn't one track, it's an aggregate of many.
-
-        Args:
-            track_ids: List of seed track UUIDs.
-            limit: Max results to return (default 20).
-            exclude_track_ids: Optional list of track IDs to exclude
-                (including the seed tracks themselves).
-
-        Returns:
-            A ``SimilarityQueryResult`` with the ranked tracks.
+        Gracefully handles mixed seed sets where some newly ingested tracks lack
+        audio embeddings, and falls back to metadata/genre/mood/tempo/artist-cooccurrence
+        when no embeddings exist and ``fallback_candidates`` is provided.
         """
         if not track_ids:
             raise ValueError("At least one track_id is required")
 
-        # Load all seed embeddings
+        # Load available seed embeddings; tolerate missing seeds when others exist or fallback given
         embeddings: list[list[float]] = []
         union_genres: set[str] = set()
+        missing_count = 0
         for tid in track_ids:
-            emb, genres = await self._get_seed_embedding(tid)
-            embeddings.append(emb)
-            union_genres.update(genres)
+            try:
+                emb, genres = await self._get_seed_embedding(tid)
+                embeddings.append(emb)
+                union_genres.update(genres)
+            except SeedTrackNotFoundError:
+                missing_count += 1
 
-        # Compute centroid (average all embeddings)
-        centroid = np.mean(embeddings, axis=0).tolist()
+        meta_seeds = [candidate_from_metadata_dict(m) for m in (seed_metadata or [])]
+        for ms in meta_seeds:
+            union_genres.update(ms.genres)
 
-        # Ensure seed tracks are excluded
         all_exclude = list(set(exclude_track_ids or []) | set(track_ids))
+
+        if not embeddings:
+            if not fallback_candidates:
+                raise SeedTrackNotFoundError(
+                    f"None of the seed tracks {track_ids} have embeddings in the index."
+                )
+            seed_objs = meta_seeds or [
+                candidate_from_metadata_dict({"track_id": tid, "genre_ids": list(union_genres)})
+                for tid in track_ids
+            ]
+            cand_objs = [candidate_from_metadata_dict(c) for c in fallback_candidates]
+            ranked = rank_metadata_candidates(
+                seeds=seed_objs,
+                candidates=cand_objs,
+                limit=limit,
+                exclude_track_ids=set(all_exclude),
+                max_per_artist=max_per_artist,
+            )
+            return SimilarityQueryResult(
+                tracks=[
+                    SimilarTrack(
+                        track_id=c.track_id,
+                        similarity_score=round(score, 6),
+                        matched_on=tags,
+                    )
+                    for c, score, tags in ranked
+                ],
+                seed_track_id=",".join(track_ids),
+                seed_genre_ids=list(union_genres),
+                total_candidates=len(cand_objs),
+                used_metadata_fallback=True,
+            )
+
+        # Compute centroid (average available embeddings)
+        centroid = np.mean(embeddings, axis=0).tolist()
 
         candidates = await self._query_nearest_neighbors(
             seed_embedding=centroid,
             exclude_track_ids=all_exclude,
             limit=limit,
         )
+
+        if not candidates and fallback_candidates:
+            seed_objs = meta_seeds or [
+                candidate_from_metadata_dict({"track_id": tid, "genre_ids": list(union_genres)})
+                for tid in track_ids
+            ]
+            cand_objs = [candidate_from_metadata_dict(c) for c in fallback_candidates]
+            ranked = rank_metadata_candidates(
+                seeds=seed_objs,
+                candidates=cand_objs,
+                limit=limit,
+                exclude_track_ids=set(all_exclude),
+                max_per_artist=max_per_artist,
+            )
+            return SimilarityQueryResult(
+                tracks=[
+                    SimilarTrack(
+                        track_id=c.track_id,
+                        similarity_score=round(score, 6),
+                        matched_on=tags,
+                    )
+                    for c, score, tags in ranked
+                ],
+                seed_track_id=",".join(track_ids),
+                seed_genre_ids=list(union_genres),
+                total_candidates=len(cand_objs),
+                used_metadata_fallback=True,
+            )
 
         # ── Apply genre boost ─────────────────────────────────────
         scored: list[SimilarTrack] = []
@@ -341,6 +448,7 @@ class SimilarityService:
             seed_track_id=",".join(track_ids),
             seed_genre_ids=list(union_genres),
             total_candidates=len(candidates),
+            used_metadata_fallback=missing_count > 0,
         )
 
     async def get_bulk_tempos(

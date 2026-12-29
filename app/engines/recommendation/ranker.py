@@ -5,6 +5,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.domain.intelligence.schemas import MusicIntent, TasteProfile, TimeOfDay, TrackCandidate
+from app.engines.recommendation.continuation import (
+    ADJACENT_GENRES,
+    canonicalize_genres,
+    genre_affinity,
+    score_against_seed_set,
+)
 
 # Scenario-adaptive weights: (context, taste, semantic, novelty)
 STRATEGY_WEIGHTS: dict[str, tuple[float, float, float, float]] = {
@@ -59,33 +65,7 @@ TIME_OF_DAY_PROFILES: dict[
     ),
 }
 
-# Adjacent genre graph for quality-gated exploration outside filter bubbles
-ADJACENT_GENRES: dict[str, set[str]] = {
-    "pop": {"indie", "r&b", "electronic", "synth-pop", "alternative", "persian-pop"},
-    "persian-pop": {"pop", "fusion", "r&b", "electronic", "indie"},
-    "indie": {"alternative", "dream-pop", "folk", "pop", "ambient", "rock"},
-    "alternative": {"indie", "rock", "pop", "dream-pop", "post-rock"},
-    "rock": {"alternative", "indie", "classic-rock", "post-rock", "blues", "metal"},
-    "electronic": {"ambient", "downtempo", "synth-pop", "house", "techno", "pop", "lo-fi"},
-    "ambient": {"electronic", "classical", "downtempo", "lo-fi", "neoclassical", "indie"},
-    "downtempo": {"ambient", "electronic", "lo-fi", "trip-hop", "chill"},
-    "traditional": {"fusion", "classical", "folk", "world", "sonnati", "persian-classical"},
-    "sonnati": {"traditional", "fusion", "persian-classical", "folk", "classical"},
-    "persian-classical": {"traditional", "sonnati", "fusion", "classical", "folk"},
-    "fusion": {"traditional", "jazz", "electronic", "world", "sonnati", "folk", "persian-pop"},
-    "hip-hop": {"r&b", "trap", "lo-fi", "electronic", "rap", "soul"},
-    "rap": {"hip-hop", "trap", "r&b", "lo-fi"},
-    "jazz": {"blues", "soul", "fusion", "lo-fi", "r&b", "classical"},
-    "classical": {"neoclassical", "ambient", "traditional", "soundtrack", "jazz"},
-    "neoclassical": {"classical", "ambient", "soundtrack", "indie"},
-    "lo-fi": {"ambient", "jazz", "hip-hop", "electronic", "downtempo"},
-    "r&b": {"soul", "hip-hop", "pop", "jazz", "persian-pop"},
-    "soul": {"r&b", "jazz", "blues", "hip-hop"},
-    "folk": {"indie", "acoustic", "traditional", "fusion", "blues"},
-    "acoustic": {"folk", "indie", "pop", "singer-songwriter"},
-    "blues": {"jazz", "soul", "rock", "folk"},
-    "world": {"fusion", "traditional", "folk", "ambient"},
-}
+# Adjacent genre graph is imported from continuation.py for single source of truth
 
 GENRE_FA_LABELS: dict[str, str] = {
     "pop": "پاپ",
@@ -135,6 +115,8 @@ class ScoredCandidate:
     skip_penalty: float = 0.0
     time_of_day_score: float = 0.0
     is_adjacent_exploration: bool = False
+    matched_on: list[str] | None = None
+    seed_similarity_score: float | None = None
 
 
 def _range_fit(value: float | None, low: float, high: float) -> float:
@@ -156,8 +138,8 @@ def is_adjacent_genre(track_genres: list[str], seed_genres: set[str]) -> bool:
     """Return True when the track belongs to a genre adjacent to (not duplicating) seed_genres."""
     if not track_genres or not seed_genres:
         return False
-    tg = {g.lower() for g in track_genres if g}
-    sg = {g.lower() for g in seed_genres if g}
+    tg = canonicalize_genres(track_genres)
+    sg = canonicalize_genres(seed_genres)
     if not tg or not sg or (tg & sg):
         return False
     adjacent: set[str] = set()
@@ -205,9 +187,10 @@ def compute_context_score(
     intent_moods = {m.lower() for m in intent.mood}
     mood_score = _jaccard_overlap(track_moods, intent_moods) if intent_moods else 0.5
 
-    track_genres = {g.lower() for g in track.genres}
-    intent_genres = {g.lower() for g in intent.desired_genres}
-    genre_bonus = _jaccard_overlap(track_genres, intent_genres) if intent_genres else 0.5
+    if intent.desired_genres:
+        genre_bonus, _ = genre_affinity(track.genres, intent.desired_genres)
+    else:
+        genre_bonus = 0.5
 
     # Hard/soft penalties for explicit negative constraints
     avoid_set = {a.lower() for a in intent.avoid}
@@ -463,6 +446,9 @@ def score_candidates(
     strategy: str = "context_aware",
     time_of_day: TimeOfDay | None = None,
     now: datetime | None = None,
+    seed_tracks: list[TrackCandidate] | None = None,
+    artist_cooccurrence: dict[str, dict[str, float]] | None = None,
+    mode: str = "standard",
 ) -> list[ScoredCandidate]:
     w_c, w_t, w_s, w_n = STRATEGY_WEIGHTS.get(strategy, STRATEGY_WEIGHTS["context_aware"])
 
@@ -476,10 +462,13 @@ def score_candidates(
 
     effective_tod = time_of_day or intent.time_of_day
     seed_genres = (
-        {g.lower() for g in profile.preferred_genres}
+        canonicalize_genres(profile.preferred_genres.keys())
         if profile and profile.preferred_genres
-        else {g.lower() for g in intent.desired_genres}
+        else canonicalize_genres(intent.desired_genres)
     )
+    if seed_tracks:
+        for st in seed_tracks:
+            seed_genres.update(canonicalize_genres(st.genres))
 
     freshness_weight = 0.14 if strategy in ("new_music_exploration", "mood_discovery") else 0.10
     repeat_weight = 0.12 if strategy == "comfort_listening" else 0.08
@@ -494,7 +483,18 @@ def score_candidates(
         repeat_affinity = compute_repeat_affinity(track, profile)
         skip_pen = compute_skip_penalty(track, profile)
 
-        # Semantic relevance blends context compatibility, popularity, and collaborative signal
+        seed_sim: float | None = None
+        matched_on: list[str] = []
+        used_seed_fallback = False
+        if seed_tracks:
+            seed_sim, matched_on, used_seed_fallback = score_against_seed_set(
+                seed_tracks,
+                track,
+                artist_cooccurrence=artist_cooccurrence,
+            )
+
+        # Semantic relevance blends context compatibility, popularity, collaborative signal,
+        # and (when seeds are provided) cold-start-safe seed similarity.
         collab = track.collaborative_score if track.collaborative_score is not None else (
             0.78 if track.is_collaborative_hit else None
         )
@@ -503,14 +503,43 @@ def score_candidates(
         else:
             s_score = 0.70 * c_score + 0.30 * track.popularity
 
-        raw_final = (
-            w_c * c_score
-            + w_t * t_score
-            + w_s * s_score
-            + w_n * n_score
-            + freshness_weight * freshness
-            + repeat_weight * repeat_affinity
-        )
+        if seed_sim is not None:
+            s_score = 0.65 * seed_sim + 0.35 * s_score
+            if mode == "playlist_completion":
+                raw_final = (
+                    0.58 * seed_sim
+                    + 0.15 * c_score
+                    + 0.10 * t_score
+                    + 0.09 * n_score
+                    + 0.08 * freshness
+                )
+            elif mode == "radio":
+                raw_final = (
+                    0.52 * seed_sim
+                    + 0.16 * c_score
+                    + 0.14 * t_score
+                    + 0.12 * n_score
+                    + 0.06 * freshness
+                )
+            else:
+                base_raw = (
+                    w_c * c_score
+                    + w_t * t_score
+                    + w_s * s_score
+                    + w_n * n_score
+                    + freshness_weight * freshness
+                    + repeat_weight * repeat_affinity
+                )
+                raw_final = 0.42 * seed_sim + 0.58 * base_raw
+        else:
+            raw_final = (
+                w_c * c_score
+                + w_t * t_score
+                + w_s * s_score
+                + w_n * n_score
+                + freshness_weight * freshness
+                + repeat_weight * repeat_affinity
+            )
         final = max(0.0, min(1.0, raw_final - skip_pen))
 
         is_adjacent = is_adjacent_genre(track.genres, seed_genres)
@@ -528,6 +557,34 @@ def score_candidates(
             is_adjacent=is_adjacent,
         )
 
+        if seed_sim is not None and skip_pen < 0.35:
+            if "cooccurrence" in matched_on:
+                reason_code = "ARTIST_COOCCURRENCE"
+                reason = "مرتبط با هنرمندان انتخابی در سلیقه شنوندگان"
+            elif "audio" in matched_on:
+                reason_code = (
+                    "PLAYLIST_AUDIO_MATCH" if mode == "playlist_completion" else "RADIO_AUDIO_MATCH"
+                )
+                reason = (
+                    "هم‌خوان با بافت صوتی پلی‌لیست شما"
+                    if mode == "playlist_completion"
+                    else "هم‌خوان با فضای صوتی آهنگ شروع"
+                )
+            elif used_seed_fallback and "catalog_fallback" not in matched_on:
+                reason_code = (
+                    "PLAYLIST_METADATA_MATCH"
+                    if mode == "playlist_completion"
+                    else "RADIO_METADATA_MATCH"
+                )
+                reason = (
+                    "نزدیک به سبک و ریتم پلی‌لیست شما"
+                    if mode == "playlist_completion"
+                    else "پیشنهاد مشابه بر اساس سبک و حال‌وهوا"
+                )
+            elif used_seed_fallback:
+                reason_code = "COLD_START_CATALOG_FALLBACK"
+                reason = "گزینه تازه برای ادامه بدون وقفه پخش"
+
         scored.append(
             ScoredCandidate(
                 candidate=track,
@@ -544,6 +601,8 @@ def score_candidates(
                 skip_penalty=round(skip_pen, 4),
                 time_of_day_score=round(tod_score, 4),
                 is_adjacent_exploration=is_adjacent,
+                matched_on=matched_on,
+                seed_similarity_score=round(seed_sim, 4) if seed_sim is not None else None,
             )
         )
 
