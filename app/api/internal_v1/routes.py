@@ -20,9 +20,9 @@ from app.domain.intelligence.schemas import (
     GamificationSuggestionRequest,
     GamificationSuggestionResponse,
     JobStatusResponse,
+    ListeningEvent,
     LyricsSyncRequest,
     LyricsSyncResponse,
-    ListeningEvent,
     MusicIntent,
     RecommendationRefreshRequest,
     RecommendationRequest,
@@ -83,6 +83,7 @@ async def parse_context(req: ContextParseRequest) -> ContextSession:
         source=intent.source,
         model_used=intent.model_used,
         summary=intent.summary,
+        time_of_day=req.time_of_day,
         expires_at=datetime.now(UTC) + timedelta(seconds=settings.context_session_ttl_seconds),
     )
     await store.save_context(session)
@@ -118,6 +119,8 @@ async def patch_context(context_id: str, req: ContextPatchRequest) -> ContextSes
         session.familiarity = req.familiarity
     if req.desired_genres is not None:
         session.desired_genres = req.desired_genres
+    if req.time_of_day is not None:
+        session.time_of_day = req.time_of_day
 
     avoid_set = list(dict.fromkeys(session.avoid))
     for item in req.add_avoid:
@@ -161,24 +164,40 @@ async def create_recommendations(req: RecommendationRequest) -> RecommendationRe
             source="manual" if context_session.source == "manual" else "llm" if context_session.source == "llm" else "heuristic_fallback",
             model_used=context_session.model_used,
             summary=context_session.summary,
+            time_of_day=context_session.time_of_day,
         )
     elif req.message:
         intent = await llm_router.parse_intent(req.message)
     else:
         intent = MusicIntent()
 
+    effective_time_of_day = (
+        req.time_of_day
+        or (context_session.time_of_day if context_session else None)
+        or intent.time_of_day
+    )
+    if effective_time_of_day is not None:
+        intent.time_of_day = effective_time_of_day
+
     profile = req.taste_profile or await store.get_profile(req.user_id)
 
-    # Cache lookup keyed by user + strategy + intent + candidate IDs
+    # Cache lookup keyed by user + strategy + context + behavioral signals
     cache_key_payload = {
         "u": req.user_id,
         "s": req.strategy,
         "l": req.limit,
+        "tod": effective_time_of_day,
+        "exp": req.exploration_ratio,
         "ctx": intent.model_dump(mode="json"),
         "ex": sorted(req.exclude_track_ids),
-        "c": [c.track_id for c in req.candidates],
+        "c": [
+            f"{c.track_id}:{c.play_count}:{c.repeat_count}:{c.skip_count}:{int(c.is_skipped)}"
+            for c in req.candidates
+        ],
     }
-    cache_hash = hashlib.sha256(json.dumps(cache_key_payload, sort_keys=True).encode()).hexdigest()[:24]
+    cache_hash = hashlib.sha256(
+        json.dumps(cache_key_payload, sort_keys=True).encode()
+    ).hexdigest()[:24]
     cache_key = f"muse:ai:rec:{cache_hash}"
     cached = await cache.get(cache_key)
     if cached:
@@ -197,6 +216,9 @@ async def create_recommendations(req: RecommendationRequest) -> RecommendationRe
         max_per_album=req.max_per_album,
         mmr_lambda=req.mmr_lambda,
         context_id=req.context_id or (context_session.context_id if context_session else None),
+        time_of_day=effective_time_of_day,
+        exploration_ratio=req.exploration_ratio,
+        now=req.now,
     )
 
     await cache.set(
@@ -227,6 +249,7 @@ async def refresh_recommendations(req: RecommendationRefreshRequest) -> Recommen
             avoid=list(context_session.avoid),
             desired_genres=context_session.desired_genres,
             summary=context_session.summary,
+            time_of_day=context_session.time_of_day,
         )
         if context_session
         else MusicIntent()
@@ -267,6 +290,7 @@ async def refresh_recommendations(req: RecommendationRefreshRequest) -> Recommen
         limit=req.limit,
         exclude_track_ids=req.exclude_track_ids,
         context_id=req.context_id,
+        time_of_day=intent.time_of_day,
     )
 
 

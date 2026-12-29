@@ -37,6 +37,11 @@ def build_taste_profile(
     genre_scores: dict[str, float] = {}
     artist_scores: dict[str, float] = {}
     mood_scores: dict[str, float] = {}
+    track_skip_scores: dict[str, float] = {}
+    artist_skip_scores: dict[str, float] = {}
+    artist_positive_events: dict[str, int] = {}
+    artist_explicit_events: dict[str, int] = {}
+    artist_repeat_raw: dict[str, float] = {}
     energy_weighted = 0.0
     energy_weight_sum = 0.0
     valence_weighted = 0.0
@@ -51,6 +56,25 @@ def build_taste_profile(
             evt_time = evt_time.replace(tzinfo=UTC)
         delta_days = max(0.0, (ref_time - evt_time).total_seconds() / 86400.0)
         decayed = base_weight * math.exp(-decay_lambda * delta_days)
+
+        if evt.event_type in ("skip", "early_skip", "dislike"):
+            skip_mag = abs(decayed)
+            track_skip_scores[evt.track_id] = track_skip_scores.get(evt.track_id, 0.0) + skip_mag
+            if evt.artist_id:
+                artist_skip_scores[evt.artist_id] = (
+                    artist_skip_scores.get(evt.artist_id, 0.0) + skip_mag
+                )
+        elif evt.artist_id and evt.event_type != "unlike":
+            artist_positive_events[evt.artist_id] = (
+                artist_positive_events.get(evt.artist_id, 0) + 1
+            )
+            if evt.event_type in ("like", "add_to_playlist", "replay"):
+                artist_explicit_events[evt.artist_id] = (
+                    artist_explicit_events.get(evt.artist_id, 0) + 1
+                )
+                artist_repeat_raw[evt.artist_id] = (
+                    artist_repeat_raw.get(evt.artist_id, 0.0) + decayed
+                )
 
         if evt.artist_id:
             artist_scores[evt.artist_id] = artist_scores.get(evt.artist_id, 0.0) + decayed
@@ -78,6 +102,28 @@ def build_taste_profile(
         peak = max(pos.values())
         return {k: round(v / peak, 4) for k, v in sorted(pos.items(), key=lambda x: -x[1])[:40]}
 
+    def _normalize_bounded(scores: dict[str, float], scale: float = 1.0) -> dict[str, float]:
+        pos = {k: v for k, v in scores.items() if v > 0}
+        if not pos:
+            return {}
+        return {
+            k: round(min(1.0, v / scale), 4)
+            for k, v in sorted(pos.items(), key=lambda x: -x[1])[:60]
+        }
+
+    # Distinguish repeat affinity vs accidental/one-off passive listens
+    repeat_artists_raw: dict[str, float] = {}
+    one_off_artists_raw: dict[str, float] = {}
+    for artist_id, pos_count in artist_positive_events.items():
+        explicit_count = artist_explicit_events.get(artist_id, 0)
+        if explicit_count >= 1 or pos_count >= 2:
+            repeat_artists_raw[artist_id] = max(
+                artist_repeat_raw.get(artist_id, 0.0),
+                artist_scores.get(artist_id, 0.0),
+            )
+        elif pos_count == 1 and artist_scores.get(artist_id, 0.0) > 0:
+            one_off_artists_raw[artist_id] = artist_scores[artist_id]
+
     avg_energy = (
         round(energy_weighted / energy_weight_sum, 3)
         if energy_weight_sum > 0
@@ -99,6 +145,10 @@ def build_taste_profile(
         preferred_genres=_normalize_positive(genre_scores),
         preferred_artists=_normalize_positive(artist_scores),
         preferred_moods=_normalize_positive(mood_scores),
+        skipped_tracks=_normalize_bounded(track_skip_scores, scale=2.0),
+        skipped_artists=_normalize_bounded(artist_skip_scores, scale=3.0),
+        repeat_artists=_normalize_positive(repeat_artists_raw),
+        one_off_artists=_normalize_positive(one_off_artists_raw),
         avg_energy=avg_energy,
         avg_valence=avg_valence,
         discovery_preference=discovery_pref,

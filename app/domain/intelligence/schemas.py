@@ -24,6 +24,9 @@ class ValenceRange(BaseModel):
         return (self.min + self.max) / 2.0
 
 
+TimeOfDay = Literal["morning", "afternoon", "evening", "night"]
+
+
 class MusicIntent(BaseModel):
     """Structured representation of what the user needs RIGHT NOW."""
 
@@ -40,6 +43,7 @@ class MusicIntent(BaseModel):
     source: Literal["llm", "heuristic_fallback", "manual"] = "heuristic_fallback"
     model_used: str = "heuristic-v1"
     summary: str = ""
+    time_of_day: TimeOfDay | None = None
 
 
 class ContextParseRequest(BaseModel):
@@ -47,6 +51,7 @@ class ContextParseRequest(BaseModel):
     session_id: str = "default"
     message: str = Field(..., min_length=1, max_length=1000)
     language: str = "fa"
+    time_of_day: TimeOfDay | None = None
 
 
 class ContextSession(BaseModel):
@@ -69,6 +74,7 @@ class ContextSession(BaseModel):
     source: str = "heuristic_fallback"
     model_used: str = "heuristic-v1"
     summary: str = ""
+    time_of_day: TimeOfDay | None = None
     expires_at: datetime
 
 
@@ -82,6 +88,7 @@ class ContextPatchRequest(BaseModel):
     add_avoid: list[str] = Field(default_factory=list)
     remove_avoid: list[str] = Field(default_factory=list)
     desired_genres: list[str] | None = None
+    time_of_day: TimeOfDay | None = None
 
 
 class ListeningEvent(BaseModel):
@@ -119,6 +126,10 @@ class TasteProfile(BaseModel):
     preferred_genres: dict[str, float] = Field(default_factory=dict)
     preferred_artists: dict[str, float] = Field(default_factory=dict)
     preferred_moods: dict[str, float] = Field(default_factory=dict)
+    skipped_tracks: dict[str, float] = Field(default_factory=dict)
+    skipped_artists: dict[str, float] = Field(default_factory=dict)
+    repeat_artists: dict[str, float] = Field(default_factory=dict)
+    one_off_artists: dict[str, float] = Field(default_factory=dict)
     avg_energy: float = 0.55
     avg_valence: float = 0.55
     discovery_preference: float = 0.4
@@ -148,6 +159,15 @@ class TrackCandidate(BaseModel):
     is_liked: bool = False
     language: str | None = None
     embedding: list[float] | None = None
+    release_date: datetime | None = None
+    days_since_release: float | None = Field(default=None, ge=0.0)
+    play_count: int = Field(default=0, ge=0)
+    repeat_count: int = Field(default=0, ge=0)
+    skip_count: int = Field(default=0, ge=0)
+    artist_skip_count: int = Field(default=0, ge=0)
+    is_skipped: bool = False
+    is_collaborative_hit: bool = False
+    collaborative_score: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class RecommendationRequest(BaseModel):
@@ -170,6 +190,9 @@ class RecommendationRequest(BaseModel):
     max_per_artist: int = Field(default=2, ge=1, le=10)
     max_per_album: int = Field(default=2, ge=1, le=10)
     mmr_lambda: float = Field(default=0.72, ge=0.0, le=1.0)
+    time_of_day: TimeOfDay | None = None
+    exploration_ratio: float | None = Field(default=None, ge=0.0, le=0.5)
+    now: datetime | None = None
 
 
 class RecommendationAdjustments(BaseModel):
@@ -201,13 +224,16 @@ class RecommendationItem(BaseModel):
     category: Literal["familiar", "discovery", "unexpected"]
     reason_code: str
     reason: str
+    freshness_score: float = 0.0
+    repeat_affinity_score: float = 0.0
+    skip_penalty: float = 0.0
 
 
 class RecommendationResponse(BaseModel):
     recommendation_id: str
     context_id: str | None = None
     strategy: str
-    model_version: str = "ranker-v1"
+    model_version: str = "ranker-v2"
     context_summary: str = ""
     tracks: list[RecommendationItem] = Field(default_factory=list)
     cache_hit: bool = False

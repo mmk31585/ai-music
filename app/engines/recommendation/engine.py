@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 from app.domain.intelligence.schemas import (
     MusicIntent,
     RecommendationItem,
     RecommendationResponse,
     TasteProfile,
+    TimeOfDay,
     TrackCandidate,
 )
 from app.engines.recommendation.diversity import balance_zones
@@ -16,7 +18,7 @@ from app.engines.recommendation.ranker import score_candidates
 class RecommendationEngine:
     """Orchestrates Context + Taste -> Ranking -> MMR Diversity -> Zone Balancing."""
 
-    MODEL_VERSION = "ranker-v1"
+    MODEL_VERSION = "ranker-v2"
 
     def recommend(
         self,
@@ -30,6 +32,9 @@ class RecommendationEngine:
         max_per_album: int = 2,
         mmr_lambda: float = 0.72,
         context_id: str | None = None,
+        time_of_day: TimeOfDay | None = None,
+        exploration_ratio: float | None = None,
+        now: datetime | None = None,
     ) -> RecommendationResponse:
         rec_id = str(uuid.uuid4())
         excluded = set(exclude_track_ids or [])
@@ -45,7 +50,21 @@ class RecommendationEngine:
                 tracks=[],
             )
 
-        ranked = score_candidates(pool, intent=intent, profile=profile, strategy=strategy)
+        effective_tod = time_of_day or intent.time_of_day
+        ranked = score_candidates(
+            pool,
+            intent=intent,
+            profile=profile,
+            strategy=strategy,
+            time_of_day=effective_tod,
+            now=now,
+        )
+
+        preferred_genres = (
+            set(profile.preferred_genres.keys())
+            if profile and profile.preferred_genres
+            else set(intent.desired_genres)
+        )
         selected = balance_zones(
             ranked,
             limit=limit,
@@ -53,6 +72,8 @@ class RecommendationEngine:
             mmr_lambda=mmr_lambda,
             max_per_artist=max_per_artist,
             max_per_album=max_per_album,
+            preferred_genres=preferred_genres,
+            exploration_ratio=exploration_ratio,
         )
 
         items = [
@@ -68,6 +89,9 @@ class RecommendationEngine:
                 category=sc.category,  # type: ignore[arg-type]
                 reason_code=sc.reason_code,
                 reason=sc.reason,
+                freshness_score=sc.freshness_score,
+                repeat_affinity_score=sc.repeat_affinity_score,
+                skip_penalty=sc.skip_penalty,
             )
             for idx, (sc, div_score) in enumerate(selected)
         ]
