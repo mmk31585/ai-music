@@ -29,7 +29,10 @@ def _load_main_with_callback_url(callback_url: str, monkeypatch: pytest.MonkeyPa
     ("callback_url", "expected_origin"),
     [
         ("https://muse.app/api/v1", "https://muse.app"),
+        ("https://muse.app/api/v1/", "https://muse.app"),
+        ("https://muse.app/api/v1///", "https://muse.app"),
         ("https://api.muse.app/api/v1", "https://api.muse.app"),
+        ("https://api.muse.app/api/v1/", "https://api.muse.app"),
         ("https://muse.app/", "https://muse.app"),
         ("http://localhost:8080/api/v1", "http://localhost:8080"),
         ("", "http://localhost:8080"),
@@ -54,7 +57,7 @@ async def test_allowed_origin_preserves_host_suffix(
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH"])
-@pytest.mark.parametrize("bad_length", ["abc", "12.5", "NaN", "10, 20"])
+@pytest.mark.parametrize("bad_length", ["abc", "12.5", "NaN", "10, 20", "-1", "-1024"])
 @pytest.mark.asyncio
 async def test_malformed_content_length_returns_400(method: str, bad_length: str) -> None:
     """Malformed Content-Length headers on mutating requests must return HTTP 400."""

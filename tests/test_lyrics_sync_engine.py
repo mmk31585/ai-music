@@ -114,6 +114,24 @@ def test_lrclib_strict_scoring_rejects_wrong_artist_and_duration() -> None:
     assert score_lrclib_candidate(wrong_duration, "Shab Bekheir", "Test Artist", 210, plain) < 65.0
 
 
+def test_lrclib_scoring_handles_non_numeric_and_string_duration() -> None:
+    plain = "hello night sky moonlight falling gently"
+    base: dict[str, object] = {
+        "trackName": "Shab Bekheir",
+        "artistName": "Test Artist",
+        "plainLyrics": plain,
+    }
+    str_dur: dict[str, object] = {**base, "duration": "210.5"}
+    bad_dur: dict[str, object] = {**base, "duration": "unknown"}
+    bool_dur: dict[str, object] = {**base, "duration": True}
+
+    assert score_lrclib_candidate(str_dur, "Shab Bekheir", "Test Artist", 211, plain) >= 85.0
+    assert score_lrclib_candidate(bad_dur, "Shab Bekheir", "Test Artist", 210, plain) > 0.0
+    assert score_lrclib_candidate(bool_dur, "Shab Bekheir", "Test Artist", 210, plain) == (
+        score_lrclib_candidate(bad_dur, "Shab Bekheir", "Test Artist", 210, plain)
+    )
+
+
 def test_map_official_text_onto_lrclib_timestamps_preserves_spelling() -> None:
     lrclib_lrc = "[00:08.20] شب بخير ای شهر\n[00:14.55] باد مياد آروم"
     official = "شب بخیر ای شهر\nباد می‌آید آرام"

@@ -68,6 +68,19 @@ _BLOCKED_METADATA_HOSTS = frozenset({"169.254.169.254", "metadata.google.interna
 # ── Text helpers ───────────────────────────────────────────────────────
 
 
+def _to_float(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return default
+    return default
+
+
 def _norm_text(s: str) -> str:
     if not s:
         return ""
@@ -208,7 +221,7 @@ def score_lrclib_candidate(
     """Strictly score an LRCLIB track candidate so wrong songs are rejected."""
     cand_title = str(item.get("trackName") or "")
     cand_artist = str(item.get("artistName") or "")
-    cand_dur = float(item.get("duration") or 0.0)
+    cand_dur = _to_float(item.get("duration"))
     cand_plain = str(item.get("plainLyrics") or item.get("syncedLyrics") or "")
 
     # Compare against both original and cleaned title/artist variants
@@ -547,7 +560,7 @@ async def _transcribe_openai_compatible(
             payload = await _post(owned)
 
     words, segments = _parse_openai_compatible_words(payload)
-    dur = float(payload.get("duration") or 0.0)
+    dur = _to_float(payload.get("duration"))
     return words, segments, dur
 
 

@@ -18,7 +18,7 @@ app = FastAPI(
 # ── CORS ───────────────────────────────────────────────────────────────
 # Internal service: allow only the Go backend's origin.
 _allowed_origin = (
-    settings.go_backend_callback_url.removesuffix("/api/v1").rstrip("/")
+    settings.go_backend_callback_url.rstrip("/").removesuffix("/api/v1").rstrip("/")
     if settings.go_backend_callback_url
     else "http://localhost:8080"
 )
@@ -43,6 +43,8 @@ async def limit_payload_size(request: Request, call_next):
         if content_length:
             try:
                 content_length_value = int(content_length)
+                if content_length_value < 0:
+                    raise ValueError("negative content length")
             except ValueError:
                 return JSONResponse(
                     status_code=400,

@@ -605,8 +605,9 @@ def align_lyrics_to_words(
     results: list[AlignedLine] = []
     i = 0
     while i < len(raw_lines):
-        if anchors[i] is not None:
-            results.append(anchors[i])  # type: ignore[arg-type]
+        anchor = anchors[i]
+        if anchor is not None:
+            results.append(anchor)
             i += 1
             continue
 
@@ -615,7 +616,8 @@ def align_lyrics_to_words(
             j += 1
 
         prev_end = results[-1].end if results else audio_start
-        next_start = anchors[j].start if j < len(raw_lines) and anchors[j] is not None else audio_end
+        next_anchor = anchors[j] if j < len(raw_lines) else None
+        next_start = next_anchor.start if next_anchor is not None else audio_end
         gap_count = j - i
         if next_start <= prev_end:
             next_start = prev_end + float(gap_count) * 3.0
