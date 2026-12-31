@@ -261,6 +261,7 @@ async def get_similar_tracks(
     track_id: str,
     limit: int = 20,
     genre: str | None = None,
+    exclude: str | None = None,
     db: AsyncSession = Depends(get_db),
 ) -> SimilarTracksResponse:
     if limit < 1:
@@ -269,6 +270,9 @@ async def get_similar_tracks(
         limit = 100
 
     genre_filter = [genre] if genre else None
+    exclude_ids = [
+        item.strip() for item in (exclude or "").split(",") if item.strip()
+    ][:200] or None
 
     service = SimilarityService(db)
     try:
@@ -276,6 +280,7 @@ async def get_similar_tracks(
             track_id=track_id,
             limit=limit,
             genre_filter=genre_filter,
+            exclude_track_ids=exclude_ids,
         )
     except SeedTrackNotFoundError as exc:
         raise HTTPException(
