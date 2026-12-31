@@ -738,7 +738,51 @@ async def transcribe_audio(
         words, segments, dur = _transcribe_local_whisper(audio_bytes, filename, language, cfg)
         return "local", words, segments, dur
 
+    if provider == "tiny_asr":
+        words, segments, dur = _transcribe_tiny_asr(audio_bytes, filename, language, cfg)
+        return "tiny_asr", words, segments, dur
+
     return "", [], [], 0.0
+
+
+def _transcribe_tiny_asr(
+    audio_bytes: bytes,
+    filename: str,
+    language: str,
+    cfg: Settings,
+) -> tuple[list[TimedWord], list[tuple[float, float, str]], float]:
+    """Run TinyASR adapter on audio bytes and normalize into TimedWord + segments."""
+    from app.domain.lyrics.transcriber import TinyASRTranscriber
+
+    suffix = os.path.splitext(filename or "audio.mp3")[1] or ".mp3"
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
+
+        adapter = TinyASRTranscriber(
+            model_path=cfg.tiny_asr_model_path,
+            cli_path=cfg.tiny_asr_cli_path,
+            language_hint=language or cfg.tiny_asr_language or "fa",
+        )
+        result = adapter.transcribe(tmp_path, language=language or cfg.tiny_asr_language or "fa")
+
+        words: list[TimedWord] = []
+        segments: list[tuple[float, float, str]] = []
+        for seg in result.segments:
+            segments.append((seg.start, seg.end, seg.text))
+            for w in seg.words:
+                words.append(TimedWord(text=w.word, start=w.start, end=w.end))
+        if not words and segments:
+            words = expand_segments_to_words(segments)
+        return words, segments, result.duration_seconds
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # ── Tier 4 & Tier 5: Envelope-aware and text-weighted LRC fallbacks ────

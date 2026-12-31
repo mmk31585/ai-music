@@ -51,8 +51,11 @@ class Settings(BaseSettings):
     ollama_base_url: str = ""
 
     # ── Cloud / Local ASR (for real audio-to-lyrics forced alignment) ────
-    asr_provider: Literal["auto", "groq", "openai", "deepgram", "local", "none"] = "auto"
+    asr_provider: Literal["auto", "groq", "openai", "deepgram", "local", "tiny_asr", "none"] = "auto"
     asr_model: str = ""
+    tiny_asr_model_path: str = ""
+    tiny_asr_cli_path: str = ""
+    tiny_asr_language: str = "fa"
     asr_timeout_seconds: float = 20.0
     audio_download_timeout_seconds: float = 10.0
     audio_max_bytes: int = 24 * 1024 * 1024  # 24 MB guard (under Groq/OpenAI 25 MB limit)
@@ -129,6 +132,11 @@ class Settings(BaseSettings):
             return "deepgram" if self.deepgram_api_key.strip() else ""
         if choice == "local":
             return "local" if importlib.util.find_spec("faster_whisper") is not None else ""
+        if choice == "tiny_asr":
+            has_tiny = bool(self.tiny_asr_cli_path.strip()) or (
+                importlib.util.find_spec("tinyasr") is not None
+            )
+            return "tiny_asr" if has_tiny else ""
 
         # auto: prefer fast free-tier cloud Whisper first, then OpenAI, Deepgram, local ML worker
         if self.groq_api_key.strip():
